@@ -18,8 +18,10 @@ import type {
 import { QuotaReader } from './quotas'
 import {
   addTurnToDetail,
+  cleanHostTitle,
   computeSessionMetrics,
   emptyTokenDetail,
+  isGenericSessionTitle,
   normalizeFsPath,
   type ParsedSession,
   TranscriptStore
@@ -88,6 +90,31 @@ function getLocalMidnightMs(now: number): number {
   const d = new Date(now)
   d.setHours(0, 0, 0, 0)
   return d.getTime()
+}
+
+/**
+ * 选出会话第 2 行标题。优先级：用户/宿主起的具体标题 → Orca 历史标题 → 日志首条用户消息
+ * → 工作区显示名 → Orca 默认占位名 → 通用称呼。交接说明英文、XML 标签等都在 cleanHostTitle 里清掉。
+ */
+export function pickSessionTitle(input: {
+  hostTitle?: string | null
+  historyTitle?: string | null
+  parsedTitle?: string | null
+  workspaceName?: string | null
+  agent: AgentKind | null
+  fallback?: string
+}): string {
+  const host = cleanHostTitle(input.hostTitle)
+  const history = cleanHostTitle(input.historyTitle)
+  const parsed = cleanHostTitle(input.parsedTitle)
+  const specific = [host, history, parsed].find((t) => t && !isGenericSessionTitle(t))
+  if (specific) return specific
+  const ws = (input.workspaceName || '').trim()
+  if (ws) return ws
+  const generic = [host, history, parsed].find(Boolean)
+  if (generic) return generic
+  if (input.fallback) return input.fallback
+  return input.agent === 'claude' ? 'Claude 会话' : input.agent === 'codex' ? 'Codex 会话' : 'Antigravity 会话'
 }
 
 function mapHostState(raw: HostLiveAgent['state']): RunState {
@@ -418,16 +445,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
 
       const effectiveState: RunState = hostAgent ? mapHostState(hostAgent.state) : metrics.effectiveState
-      const cleanHostTitle = (raw: string | null | undefined): string => {
-        const s = (raw || '').trim()
-        if (!s || s.startsWith('The saved chat history below provides context')) return ''
-        return s
-      }
-      const title =
-        cleanHostTitle(hostAgent?.title) ||
-        cleanHostTitle(meta?.title) ||
-        parsed.title ||
-        (parsed.agent === 'claude' ? 'Claude 会话' : parsed.agent === 'codex' ? 'Codex 会话' : 'Antigravity 会话')
+      const workspaceName = matchedWs?.name ?? (matchesFocusedWs ? focusedDisplayName : parsed.cwd ? path.basename(parsed.cwd) : null)
+      const title = pickSessionTitle({
+        hostTitle: hostAgent?.title,
+        historyTitle: meta?.title,
+        parsedTitle: parsed.title,
+        workspaceName,
+        agent: parsed.agent
+      })
 
       candidates.push({
         parsed,
@@ -435,7 +460,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         hostAgent,
         title,
         workspaceId: matchedWs?.id ?? meta?.workspaceId ?? (matchesFocusedWs ? focusedWorkspaceId : null),
-        workspaceName: matchedWs?.name ?? (matchesFocusedWs ? focusedDisplayName : parsed.cwd ? path.basename(parsed.cwd) : null),
+        workspaceName,
         matchesFocusedWs,
         effectiveState
       })
@@ -553,7 +578,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         id: `ev-${ev.paneKey}`,
         kind: ev.state === 'blocked' ? 'permission' : 'question',
         agent: null,
-        title: ev.title?.trim() || ws?.name || '其他任务',
+        title: pickSessionTitle({ hostTitle: ev.title, workspaceName: ws?.name, agent: null, fallback: '其他任务' }),
         workspaceName: ws ? (ws.project ? `${ws.project} · ${ws.name}` : ws.name) : null,
         workspaceId: ev.workspaceId,
         terminalId: ev.terminalId,

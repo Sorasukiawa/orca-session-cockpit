@@ -113,21 +113,77 @@ function computeTps(startMs: number | null, endMs: number, generatedTokens: numb
   return { durationSec, tps: rawTps }
 }
 
-function sanitizeTitle(raw: string): string | null {
+// Orca 交接（handoff）对话的首条消息以这段英文说明开头，真正的用户消息在 marker 之后。
+// Orca 的会话历史标题会截取这段开头（如 "The saved chat history below provides context for the new …"），
+// 所以既要能从完整原文里取出真实消息，也要能识别被截断、拿不到 marker 的标题。
+const HANDOFF_LEAD_RE = /^the saved chat history\b/i
+const HANDOFF_ANYWHERE_RE = /the saved chat history below provides context/i
+const HANDOFF_MARKER = 'Use the current user message for instructions.'
+// Orca 派工（dispatched worker）的首条消息是一大段英文前言，真正任务在 "=== TASK ===" 之后
+const WORKER_PREAMBLE_RE = /^you are working inside orca\b/i
+const WORKER_TASK_MARKER = '=== TASK ==='
+const GENERIC_SESSION_TITLE_RE = /^(claude( code)?|codex|antigravity|agy|gemini)(\s+(chat|会话|对话))?$/i
+// 终端标题前的转圈/状态符号（Braille 点阵、✳ ✻ 等），只用于比对与展示前清掉
+const TITLE_GLYPH_PREFIX_RE = /^[\s\u2800-\u28FF\u2722-\u273D\u00B7\u2022\u25CF\u25CB]+/u
+
+/** 从一条用户消息原文中提取可读标题；交接说明、纯系统注入或无正文时返回 null。 */
+export function extractUserTitle(raw: string): string | null {
+  if (!raw) return null
   let text = raw
-    .replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, ' ')
-    .replace(/<[^>]+>/g, ' ')
+  if (HANDOFF_ANYWHERE_RE.test(text.slice(0, 600))) {
+    // 交接正文里可能嵌套旧的交接说明，取最后一个 marker 之后才是这次的用户消息
+    const idx = text.lastIndexOf(HANDOFF_MARKER)
+    if (idx === -1) return null
+    text = text.slice(idx + HANDOFF_MARKER.length)
+    const closeIdx = text.search(/<\/USER_REQUEST>/i)
+    if (closeIdx !== -1) text = text.slice(0, closeIdx)
+  } else {
+    // Antigravity 把用户原话包在 <USER_REQUEST> 里，其余 <ADDITIONAL_METADATA> 等是系统注入
+    const wrapped = text.match(/<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
+    if (wrapped) text = wrapped[1]
+  }
+  if (WORKER_PREAMBLE_RE.test(text.trimStart())) {
+    // Antigravity 日志会截掉长消息中段，拿不到任务标记时宁可回退，也不显示前言或半截正文
+    const idx = text.indexOf(WORKER_TASK_MARKER)
+    if (idx === -1) return null
+    text = text.slice(idx + WORKER_TASK_MARKER.length)
+  } else if (/^\s*─+\s*From:/.test(text)) {
+    // Orca 编排邮件（"──── From: … ────\nSubject: …"）用主题行当标题
+    const subject = text.match(/^Subject:\s*(.+)$/m)?.[1]?.trim()
+    if (!subject) return null
+    text = subject
+  }
+  text = text
+    .replace(/<([A-Za-z][\w:-]*)\b[^>]*>[\s\S]*?<\/\1>/g, ' ')
+    .replace(/<\/?[A-Za-z][\w:-]*\b[^>]*>/g, ' ')
+    .replace(/^(\s*\[Image #\d+\]\s*)+/i, '')
     .replace(/\s+/g, ' ')
     .trim()
+  if (!text || text.startsWith('# AGENTS.md') || HANDOFF_LEAD_RE.test(text) || WORKER_PREAMBLE_RE.test(text)) return null
+  // 标题里不需要 Markdown 记号
+  text = text.replace(/^#{1,6}\s+/, '').replace(/\*\*|__|`/g, '').trim()
   if (!text) return null
-  if (text.startsWith('The saved chat history below provides context')) {
-    const marker = 'Use the current user message for instructions.'
-    const idx = text.indexOf(marker)
-    if (idx === -1) return null
-    text = text.slice(idx + marker.length).replace(/^\[Image #\d+\]\s*/i, '').trim()
-  }
-  if (!text || text.startsWith('# AGENTS.md')) return null
   return text.length > 72 ? `${text.slice(0, 71)}…` : text
+}
+
+/** 清洗 Orca 宿主给的标题（agents.list / agent.listSessions / 事件）；不可用时返回空串。 */
+export function cleanHostTitle(raw: string | null | undefined): string {
+  const s = (raw || '').replace(TITLE_GLYPH_PREFIX_RE, '').trim()
+  if (!s) return ''
+  if (
+    HANDOFF_ANYWHERE_RE.test(s) ||
+    HANDOFF_LEAD_RE.test(s) ||
+    WORKER_PREAMBLE_RE.test(s) ||
+    /<[A-Za-z][\w:-]*\b[^>]*>/.test(s)
+  ) {
+    return extractUserTitle(s) ?? ''
+  }
+  return s
+}
+
+/** Orca 默认给新对话起的占位名（如 "Antigravity Chat"），信息量低于真实首条消息。 */
+export function isGenericSessionTitle(title: string): boolean {
+  return GENERIC_SESSION_TITLE_RE.test(title.trim())
 }
 
 function extractText(content: unknown): string {
@@ -224,7 +280,7 @@ export function applyClaudeLines(session: ParsedSession, lines: string[]): void 
       const msg = obj.message as { content?: unknown } | undefined
       const rawText = extractText(msg?.content)
       if (!session.title && rawText) {
-        const clean = sanitizeTitle(rawText)
+        const clean = extractUserTitle(rawText)
         if (clean) session.title = clean
       }
       session.state = 'working'
@@ -411,7 +467,7 @@ export function applyCodexLines(session: ParsedSession, lines: string[]): void {
       if (payload.type === 'message' && payload.role === 'user') {
         const text = extractText(payload.content)
         if (!session.title && text) {
-          const clean = sanitizeTitle(text)
+          const clean = extractUserTitle(text)
           if (clean) session.title = clean
         }
         session.state = 'working'
@@ -481,7 +537,7 @@ export function applyCodexLines(session: ParsedSession, lines: string[]): void {
       if (evType === 'task_started' || evType === 'user_message') {
         if (tsMs) session.lastStartMs = tsMs
         if (evType === 'user_message' && typeof payload.message === 'string' && !session.title) {
-          const clean = sanitizeTitle(payload.message)
+          const clean = extractUserTitle(payload.message)
           if (clean) session.title = clean
         }
         session.state = 'working'
@@ -632,7 +688,7 @@ export function applyAntigravityLines(session: ParsedSession, lines: string[]): 
       if (tsMs) session.lastStartMs = tsMs
       const content = typeof obj.content === 'string' ? obj.content : ''
       if (!session.title && content) {
-        const clean = sanitizeTitle(content)
+        const clean = extractUserTitle(content)
         if (clean) session.title = clean
       }
       if (!session.cwd && content) {

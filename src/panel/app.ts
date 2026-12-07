@@ -136,13 +136,15 @@ function renderSegmentedBar(snap: CockpitSnapshot): string {
 }
 
 function renderQuotaRow(label: string, win: QuotaWindowSnapshot | null): string {
+  // 每行 4 格（名称 / 方块条 / 余量 / 重置），由 .sc-quotas 统一网格对齐，两行方块条起止严格一致
   const totalCells = 20
   if (!win) {
     return `
       <div class="sc-q-row">
         <span class="sc-q-name">${esc(label)}</span>
         <div class="sc-q-seg-bar">${Array.from({ length: totalCells }, () => '<span class="sc-q-cell"></span>').join('')}</div>
-        <span class="sc-q-val"><span class="sc-q-empty">暂无</span></span>
+        <span class="sc-q-val sc-q-empty">暂无</span>
+        <span class="sc-q-reset"></span>
       </div>
     `
   }
@@ -158,7 +160,8 @@ function renderQuotaRow(label: string, win: QuotaWindowSnapshot | null): string 
     <div class="sc-q-row" title="已用 ${win.usedPercent}% · 剩余 ${rem}%${reset ? ` · ${reset} 重置` : ''}">
       <span class="sc-q-name">${esc(label)}</span>
       <div class="sc-q-seg-bar">${cells.join('')}</div>
-      <span class="sc-q-val">余 ${rem}%${reset ? `<span class="sc-q-reset">${esc(reset)}</span>` : ''}</span>
+      <span class="sc-q-val ${tone === 'on' ? '' : tone}">余 ${rem}%</span>
+      <span class="sc-q-reset">${esc(reset)}</span>
     </div>
   `
 }
@@ -216,28 +219,25 @@ function renderQuotasSection(snap: CockpitSnapshot): string {
   `
 }
 
+const WAIT_KIND_LABEL: Record<CockpitSnapshot['waitingConfirmations'][number]['kind'], string> = {
+  bot: 'Bot',
+  permission: '权限',
+  plan: '方案',
+  question: '选择'
+}
+
 function renderWaitingSection(snap: CockpitSnapshot, position: 'top' | 'bottom'): string {
   const items = snap.waitingConfirmations || []
   if (position === 'top') {
     if (items.length === 0) return ''
+    // 单层暖橘底：标签行（类型 · 来源 · 前往）→ 标题 → 问题摘要（最多两行），条目之间只用发丝线分隔
     return `
       <section class="sc-wait-banner">
         <div class="sc-wait-box">
-          <div class="sc-wait-head">
-            <span>其他任务等你确认 · ${items.length}</span>
-            <span>点一下直达</span>
-          </div>
+          <div class="sc-wait-head">其他任务等你确认<span class="sc-wait-count">${items.length}</span></div>
           ${items
             .map((w) => {
-              const tag =
-                w.kind === 'bot'
-                  ? 'Bot'
-                  : w.kind === 'permission'
-                    ? '权限'
-                    : w.kind === 'plan'
-                      ? '方案'
-                      : '选择'
-              const loc = w.workspaceName && w.workspaceName !== w.title ? `${w.workspaceName} · ` : ''
+              const loc = w.workspaceName && w.workspaceName !== w.title ? w.workspaceName : ''
               return `
                 <button
                   type="button"
@@ -248,12 +248,15 @@ function renderWaitingSection(snap: CockpitSnapshot, position: 'top' | 'bottom')
                   data-wait-key="${esc(w.sessionKey || '')}"
                   data-wait-bot="${esc(w.botId || '')}"
                   data-wait-bot-chat="${esc(w.botChatId || '')}"
+                  title="${esc(`${loc ? `${loc} · ` : ''}${w.title}\n${w.reason}`)}"
                 >
-                  <span class="sc-wait-info">
-                    <span class="sc-wait-title">[${tag}] ${esc(loc)}${esc(w.title)}</span>
-                    <span class="sc-wait-reason">${esc(w.reason)}</span>
+                  <span class="sc-wait-meta">
+                    <span class="sc-wait-tag">${WAIT_KIND_LABEL[w.kind] ?? '选择'}</span>
+                    ${loc ? `<span class="sc-wait-loc">${esc(loc)}</span>` : ''}
                   </span>
                   <span class="sc-wait-go">前往 →</span>
+                  <span class="sc-wait-title">${esc(w.title)}</span>
+                  <span class="sc-wait-reason">${esc(w.reason)}</span>
                 </button>
               `
             })
@@ -266,13 +269,18 @@ function renderWaitingSection(snap: CockpitSnapshot, position: 'top' | 'bottom')
   // Quiet bottom indicator when all clear
   if (items.length > 0) return ''
   return `
-    <section class="sc-section">
+    <section class="sc-section sc-section-quiet">
       <div class="sc-wait-calm">
         <span class="sc-sec-title">其他任务确认</span>
-        <span class="sc-wait-calm-ok"><span class="sc-dot working" style="box-shadow:none"></span>全部畅通，无待确认</span>
+        <span class="sc-wait-calm-ok"><span class="sc-dot working"></span>全部畅通，无待确认</span>
       </div>
     </section>
   `
+}
+
+function splitPath(p: string): { dir: string; base: string } {
+  const idx = p.lastIndexOf('/')
+  return idx === -1 ? { dir: '', base: p } : { dir: p.slice(0, idx + 1), base: p.slice(idx + 1) }
 }
 
 function renderChangesSection(snap: CockpitSnapshot): string {
@@ -281,38 +289,38 @@ function renderChangesSection(snap: CockpitSnapshot): string {
     ? `<span class="sc-sec-stat">非 Git 目录</span>`
     : g.fileCount === 0
       ? `<span class="sc-sec-stat">工作区干净</span>`
-      : `<span class="sc-sec-stat">${g.fileCount} 文件 <span class="sc-add">+${g.totalAdded}</span><span class="sc-del">-${g.totalDeleted}</span></span>`
+      : `<span class="sc-sec-stat">${g.fileCount} 文件<span class="sc-add">+${g.totalAdded}</span><span class="sc-del">-${g.totalDeleted}</span></span>`
 
+  // 只列文件清单（目录淡、文件名清晰，长路径先截目录），不铺代码 Diff
   const filesHtml =
     g.isGitRepo && g.fileCount > 0
       ? `
         <div class="sc-file-list">
           ${g.files
             .slice(0, 12)
-            .map(
-              (f) => `
+            .map((f) => {
+              const { dir, base } = splitPath(f.path)
+              return `
                 <button type="button" class="sc-file-item" data-open-file="${esc(f.path)}" title="在 Orca 中打开 ${esc(f.path)}">
-                  <span class="sc-file-left">
-                    <span class="sc-file-code ${esc(f.status)}">${esc(f.status)}</span>
-                    <span class="sc-file-path">${esc(f.path)}</span>
-                  </span>
-                  <span class="sc-file-stat">
-                    ${f.added > 0 ? `<span class="sc-add">+${f.added}</span>` : ''}
-                    ${f.deleted > 0 ? `<span class="sc-del">-${f.deleted}</span>` : ''}
-                    ${f.added === 0 && f.deleted === 0 ? `<span class="sc-q-empty">±0</span>` : ''}
-                  </span>
+                  <span class="sc-file-code ${esc(f.status)}">${esc(f.status)}</span>
+                  <span class="sc-file-path">${dir ? `<span class="sc-file-dir">${esc(dir)}</span>` : ''}<span class="sc-file-base">${esc(base)}</span></span>
+                  <span class="sc-file-stat">${
+                    f.added === 0 && f.deleted === 0
+                      ? '<span class="sc-q-empty">±0</span>'
+                      : `${f.added > 0 ? `<span class="sc-add">+${f.added}</span>` : ''}${f.deleted > 0 ? `<span class="sc-del">-${f.deleted}</span>` : ''}`
+                  }</span>
                 </button>
               `
-            )
+            })
             .join('')}
-          ${g.files.length > 12 || g.truncated ? `<div class="sc-q-empty" style="padding:4px 6px 0">共 ${g.fileCount} 个改动文件（已按改动行数排序）</div>` : ''}
+          ${g.files.length > 12 || g.truncated ? `<div class="sc-file-more">共 ${g.fileCount} 个改动文件，按改动行数排序</div>` : ''}
         </div>
       `
       : ''
 
   return `
     <section class="sc-section">
-      <div class="sc-sec-head" style="${filesHtml ? '' : 'margin-bottom:0'}">
+      <div class="sc-sec-head ${filesHtml ? '' : 'solo'}">
         <span class="sc-sec-title">改动</span>
         ${statHtml}
       </div>
@@ -328,19 +336,22 @@ function renderTodosSection(snap: CockpitSnapshot): string {
   const personalOpen = personalTodos.filter((t) => !t.done).length
   const personalDone = personalTodos.length - personalOpen
 
+  // 完全没有待办时右侧不放任何字，只留下面一条干净的输入框
   const countLabel =
     aiTodos.length > 0
       ? `AI ${aiDone}/${aiTodos.length}${personalOpen > 0 ? ` · 个人 ${personalOpen}` : ''}`
       : personalOpen > 0
         ? `${personalOpen} 项待办`
-        : '全部清零'
+        : personalDone > 0
+          ? '已全部完成'
+          : ''
 
   return `
     <section class="sc-section">
       <div class="sc-sec-head">
         <span class="sc-sec-title">待办</span>
         <div class="sc-actions">
-          <span class="sc-sec-stat">${esc(countLabel)}</span>
+          ${countLabel ? `<span class="sc-sec-stat">${esc(countLabel)}</span>` : ''}
           ${personalDone > 0 ? `<button type="button" class="sc-link-btn" data-action="clear-done">清已完成</button>` : ''}
         </div>
       </div>
@@ -348,10 +359,7 @@ function renderTodosSection(snap: CockpitSnapshot): string {
       ${
         aiTodos.length > 0
           ? `
-            <div class="sc-group-cap">
-              <span>AI 当前步骤（自动同步）</span>
-              <span>${aiDone}/${aiTodos.length}</span>
-            </div>
+            <div class="sc-group-cap"><span>AI 当前步骤（自动同步）</span></div>
             <div class="sc-todo-list">
               ${aiTodos
                 .map((item) => {
@@ -388,9 +396,7 @@ function renderTodosSection(snap: CockpitSnapshot): string {
                 .join('')}
             </div>
           `
-          : aiTodos.length === 0
-            ? `<div class="sc-empty" style="padding:2px 0 6px">暂无待办，下面敲一句回车就能记下来。</div>`
-            : ''
+          : ''
       }
 
       <form class="sc-todo-form" id="sc-todo-form">
@@ -399,7 +405,7 @@ function renderTodosSection(snap: CockpitSnapshot): string {
           class="sc-todo-input"
           type="text"
           maxlength="140"
-          placeholder="+ 记一条本工作区待办，回车保存…"
+          placeholder="＋ 记一条本工作区待办，回车保存"
           value="${esc(draftTodo)}"
         />
       </form>

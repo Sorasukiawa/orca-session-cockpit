@@ -8,8 +8,10 @@ import {
   applyAntigravityLines,
   applyClaudeLines,
   applyCodexLines,
+  cleanHostTitle,
   computeSessionMetrics,
   createParsedSession,
+  extractUserTitle,
   TranscriptStore
 } from './transcripts'
 import * as workerMod from './worker'
@@ -161,6 +163,83 @@ describe('session-cockpit core logic', () => {
     assert.equal(sess.aiTodos[1].text, '写面板')
   })
 
+  test('strips the English Orca handoff preamble from session titles (regression)', () => {
+    const sess = createParsedSession({
+      agent: 'antigravity',
+      filePath: '/tmp/ag-handoff/transcript.jsonl',
+      sessionIdHint: 'ag-handoff',
+      mtimeMs: Date.now(),
+      sizeBytes: 100,
+      isSubagentHint: false
+    })
+    // 与真实 Antigravity 交接会话首条 USER_INPUT 同构：说明 + 旧对话摘录 + marker + 真正的用户消息
+    const handoff = [
+      '<USER_REQUEST>',
+      'The saved chat history below provides context for the new user message that follows it.',
+      'The prior provider session is read-only context; do not resume or modify it.',
+      '',
+      'Recent saved chat context (earlier messages may be omitted below):',
+      '````text',
+      '[Orca: some saved chat messages or tool details omitted from this excerpt]',
+      '',
+      '[user] 帮我看看 Orca 有什么好用的插件',
+      '',
+      '[assistant] 已收尾，可归档',
+      '````',
+      '',
+      'Treat workspace files as authoritative if they differ from the transcript.',
+      '',
+      'Use the current user message for instructions.[Image #1] 我想要直观看到当前上下文额度总量和每秒 token 数。',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-12-07T04:15:06-08:00.',
+      '</ADDITIONAL_METADATA>'
+    ].join('\n')
+    applyAntigravityLines(sess, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date().toISOString(), content: handoff })
+    ])
+    assert.equal(sess.title, '我想要直观看到当前上下文额度总量和每秒 token 数。')
+
+    // 普通 Antigravity 消息只取 <USER_REQUEST> 里的原话
+    assert.equal(
+      extractUserTitle('<USER_REQUEST>\n那就先做一个吧\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>'),
+      '那就先做一个吧'
+    )
+    // 交接正文被截断、拿不到 marker 时不显示英文
+    assert.equal(extractUserTitle('The saved chat history below provides context for the new user message that follows it.\n[user] 旧消息'), null)
+
+    // Orca 会话历史 / 宿主给的截断英文标题一律视为不可用
+    assert.equal(cleanHostTitle('The saved chat history below provides context for the new user message that follows it. The p...'), '')
+    assert.equal(cleanHostTitle('The saved chat history below provides context for the new …'), '')
+    assert.equal(cleanHostTitle('⠂ 修复登录验证'), '修复登录验证')
+
+    // Orca 派工前言：取 === TASK === 之后的任务正文；日志截掉标记时回退
+    assert.equal(
+      extractUserTitle('You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n...\n=== TASK ===\n请对 **Session Cockpit** 做一轮精修'),
+      '请对 Session Cockpit 做一轮精修'
+    )
+    assert.equal(extractUserTitle('You are working inside Orca, a multi-agent IDE.\n<truncated 7991 bytes>\n。如果手机上'), null)
+
+    // 标题优先级：具体宿主标题 → 首条用户消息 → 工作区显示名 → 通用称呼
+    const englishHistory = 'The saved chat history below provides context for the new user message that follows it. The p...'
+    assert.equal(
+      workerMod.pickSessionTitle({ hostTitle: '驾驶舱｜精修', historyTitle: englishHistory, parsedTitle: sess.title, workspaceName: '日常助理', agent: 'antigravity' }),
+      '驾驶舱｜精修'
+    )
+    assert.equal(
+      workerMod.pickSessionTitle({ hostTitle: 'Antigravity Chat', historyTitle: englishHistory, parsedTitle: sess.title, workspaceName: '日常助理', agent: 'antigravity' }),
+      '我想要直观看到当前上下文额度总量和每秒 token 数。'
+    )
+    assert.equal(
+      workerMod.pickSessionTitle({ hostTitle: 'Antigravity Chat', historyTitle: englishHistory, parsedTitle: null, workspaceName: '日常助理', agent: 'antigravity' }),
+      '日常助理'
+    )
+    assert.equal(
+      workerMod.pickSessionTitle({ hostTitle: null, historyTitle: englishHistory, parsedTitle: null, workspaceName: null, agent: 'antigravity' }),
+      'Antigravity 会话'
+    )
+  })
+
   test('parses git porcelain and numstat accurately', () => {
     const porcelain = '## main...origin/main\0 M src/a.ts\0A  src/b.ts\0?? notes.md\0'
     const parsed = parsePorcelainZ(porcelain)
@@ -295,6 +374,22 @@ describe('session-cockpit core logic', () => {
         waitingConfirmations: Array<{ title: string }>
       }
       assert.equal(snapCleared.waitingConfirmations.some((w) => w.title === '后台重构任务'), false)
+
+      // 宿主事件带着英文交接标题时，回退到工作区显示名
+      await worker.emit('agent.status.changed', {
+        workspaceId: 'ws-1',
+        paneKey: 'pane-3',
+        terminalId: 'term-3',
+        title: 'The saved chat history below provides context for the new …',
+        state: 'blocked',
+        receivedAt: Date.now()
+      })
+      const snapHandoff = (await worker.request('cockpit.get')) as {
+        waitingConfirmations: Array<{ title: string; terminalId: string | null }>
+      }
+      const handoffItem = snapHandoff.waitingConfirmations.find((w) => w.terminalId === 'term-3')
+      assert.ok(handoffItem)
+      assert.equal(handoffItem?.title, '日常助理')
       assert.equal(worker.refusals.length, 0)
     } finally {
       await worker.deactivate()

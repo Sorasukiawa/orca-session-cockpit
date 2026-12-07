@@ -20,25 +20,32 @@
   src: url("./fonts/newsreader-latin-400-normal.woff2") format("woff2");
 }
 
+/*
+ * 色板：Claude Paper · 微深暖夜 (B1) 为默认，html.light 为暖纸浅色。
+ * 绿、紫灰、陶土橘都压低了饱和度，大面积色块（方块条）再降一点不透明度，
+ * 让数字本身成为主角；文字层级只用 fg-strong / fg / muted / faint 四档。
+ */
 :root {
   --sc-bg: var(--orca-background, #161513);
   --sc-surface: var(--orca-card, #1e1d1b);
-  --sc-surface-hover: rgba(255, 255, 255, 0.045);
+  --sc-hover: rgba(235, 230, 220, 0.045);
   --sc-fg: var(--orca-foreground, #ebe6dc);
-  --sc-fg-strong: #f4f0e6;
+  --sc-fg-strong: #f3eee5;
   --sc-muted: var(--orca-muted-foreground, #9b948a);
-  --sc-faint: #6f6960;
-  --sc-rule: rgba(235, 230, 220, 0.075);
-  --sc-rule-soft: rgba(235, 230, 220, 0.055);
+  --sc-faint: #746d64;
+  --sc-rule: rgba(235, 230, 220, 0.08);
+  --sc-rule-soft: rgba(235, 230, 220, 0.05);
   --sc-accent: #d97757;
-  --sc-accent-soft: rgba(217, 119, 87, 0.14);
-  --sc-accent-border: rgba(217, 119, 87, 0.36);
-  --sc-ok: #58b982;
-  --sc-ok-soft: rgba(88, 185, 130, 0.14);
-  --sc-warn: #d99b52;
-  --sc-danger: #e27874;
-  --sc-cache: #8d82a8;
-  --sc-track: rgba(235, 230, 220, 0.09);
+  --sc-accent-wash: rgba(217, 119, 87, 0.07);
+  --sc-accent-soft: rgba(217, 119, 87, 0.13);
+  --sc-accent-line: rgba(217, 119, 87, 0.2);
+  --sc-accent-border: rgba(217, 119, 87, 0.34);
+  --sc-ok: #6db58a;
+  --sc-ok-soft: rgba(109, 181, 138, 0.14);
+  --sc-warn: #d49a58;
+  --sc-danger: #de7a72;
+  --sc-cache: #8e85a6;
+  --sc-track: rgba(235, 230, 220, 0.075);
   --sc-font-sans: "SC Figtree", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
   --sc-font-serif: "SC Newsreader", Georgia, "Songti SC", serif;
   --sc-font-mono: var(--orca-font-mono, "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace);
@@ -47,22 +54,24 @@
 html.light {
   --sc-bg: var(--orca-background, #f6f3ec);
   --sc-surface: var(--orca-card, #eee9df);
-  --sc-surface-hover: rgba(34, 30, 26, 0.045);
+  --sc-hover: rgba(43, 40, 36, 0.045);
   --sc-fg: var(--orca-foreground, #2b2824);
-  --sc-fg-strong: #191714;
-  --sc-muted: var(--orca-muted-foreground, #767067);
-  --sc-faint: #9e978c;
-  --sc-rule: rgba(43, 40, 36, 0.08);
+  --sc-fg-strong: #1b1916;
+  --sc-muted: var(--orca-muted-foreground, #736d64);
+  --sc-faint: #9d968b;
+  --sc-rule: rgba(43, 40, 36, 0.09);
   --sc-rule-soft: rgba(43, 40, 36, 0.055);
-  --sc-accent: #c45e3d;
-  --sc-accent-soft: rgba(196, 94, 61, 0.11);
-  --sc-accent-border: rgba(196, 94, 61, 0.34);
-  --sc-ok: #2d8a5b;
-  --sc-ok-soft: rgba(45, 138, 91, 0.12);
-  --sc-warn: #b87624;
-  --sc-danger: #c44d49;
-  --sc-cache: #6f6294;
-  --sc-track: rgba(43, 40, 36, 0.09);
+  --sc-accent: #c25f3f;
+  --sc-accent-wash: rgba(194, 95, 63, 0.06);
+  --sc-accent-soft: rgba(194, 95, 63, 0.11);
+  --sc-accent-line: rgba(194, 95, 63, 0.18);
+  --sc-accent-border: rgba(194, 95, 63, 0.32);
+  --sc-ok: #3c8a62;
+  --sc-ok-soft: rgba(60, 138, 98, 0.13);
+  --sc-warn: #b47a2e;
+  --sc-danger: #c0504b;
+  --sc-cache: #7d7299;
+  --sc-track: rgba(43, 40, 36, 0.085);
 }
 
 * {
@@ -80,21 +89,25 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+button,
+input {
+  font-family: inherit;
+}
+
 .sc-root {
-  padding: 14px 16px 20px;
+  padding: 14px 16px 22px;
   display: flex;
   flex-direction: column;
-  gap: 0;
   min-height: 100vh;
 }
 
-/* Header */
+/* ── Header ─────────────────────────────────────────────── */
 .sc-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 
 .sc-ident {
@@ -121,7 +134,7 @@ html, body {
 }
 
 .sc-agent-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--sc-fg-strong);
   letter-spacing: 0.01em;
@@ -147,7 +160,6 @@ html, body {
   background: transparent;
   border: 1px solid transparent;
   color: var(--sc-muted);
-  font-family: var(--sc-font-sans);
   font-size: 11px;
   padding: 2px 7px;
   border-radius: 5px;
@@ -155,7 +167,7 @@ html, body {
   transition: background 0.14s, color 0.14s, border-color 0.14s;
 }
 .sc-link-btn:hover {
-  background: var(--sc-surface-hover);
+  background: var(--sc-hover);
   color: var(--sc-fg);
 }
 .sc-link-btn.active {
@@ -178,7 +190,7 @@ html, body {
   transition: background 0.14s, color 0.14s;
 }
 .sc-icon-btn:hover {
-  background: var(--sc-surface-hover);
+  background: var(--sc-hover);
   color: var(--sc-fg);
 }
 .sc-icon-btn.spinning svg {
@@ -192,24 +204,30 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   font-size: 11.5px;
   color: var(--sc-muted);
-  margin-bottom: 12px;
+  margin-bottom: 14px;
 }
 .sc-session-title {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .sc-branch {
+  /* 长分支名最多占 42%，先保证会话标题读得出来 */
   font-family: var(--sc-font-mono);
   font-size: 10.5px;
   color: var(--sc-faint);
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 42%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-/* Status Banner (C's dynamic "此刻" strip, styled with A's restraint) */
+/* ── 此刻状态条：只在有具体步骤 / 等你回复 / 临近压缩时出现 ── */
 .sc-now-strip {
   padding: 8px 10px;
   border-radius: 7px;
@@ -228,7 +246,8 @@ html, body {
   border-color: var(--sc-accent-border);
 }
 .sc-now-strip.waiting {
-  border-color: var(--sc-accent-border);
+  background: var(--sc-accent-wash);
+  border-color: var(--sc-accent-line);
 }
 .sc-now-text {
   min-width: 0;
@@ -255,9 +274,9 @@ html, body {
   filter: brightness(1.08);
 }
 
-/* Hero Context + Speed (A's Newsreader serenity + B's crisp precision) */
+/* ── Hero：大号衬线百分比 + 清晰 tok/s ───────────────────── */
 .sc-hero {
-  padding-bottom: 15px;
+  padding-bottom: 16px;
   border-bottom: 1px solid var(--sc-rule);
 }
 
@@ -272,6 +291,7 @@ html, body {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  min-width: 0;
 }
 
 .sc-pct {
@@ -279,7 +299,7 @@ html, body {
   font-size: 46px;
   font-weight: 400;
   line-height: 1;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.035em;
   color: var(--sc-fg-strong);
   font-variant-numeric: tabular-nums;
 }
@@ -287,30 +307,33 @@ html, body {
   color: var(--sc-accent);
 }
 .sc-pct-unit {
-  font-family: var(--sc-font-serif);
-  font-size: 20px;
+  font-size: 19px;
+  letter-spacing: 0;
   color: var(--sc-muted);
-  margin-left: 1px;
+  margin-left: 2px;
 }
 
 .sc-ctx-frac {
   font-family: var(--sc-font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--sc-muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .sc-tps-right {
-  text-align: right;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  text-align: right;
+  flex-shrink: 0;
 }
 .sc-tps-val {
   font-family: var(--sc-font-mono);
-  font-size: 19px;
+  font-size: 20px;
   font-weight: 600;
-  line-height: 1.1;
+  line-height: 1.05;
+  letter-spacing: -0.01em;
   color: var(--sc-fg-strong);
   font-variant-numeric: tabular-nums;
 }
@@ -320,20 +343,22 @@ html, body {
 .sc-tps-unit {
   font-size: 10.5px;
   font-weight: 400;
+  letter-spacing: 0;
   color: var(--sc-muted);
-  margin-left: 2px;
+  margin-left: 3px;
 }
 .sc-tps-sub {
   font-family: var(--sc-font-mono);
   font-size: 10.5px;
   color: var(--sc-muted);
-  margin-top: 2px;
+  margin-top: 4px;
+  white-space: nowrap;
 }
 
-/* Segmented Context Gauge */
+/* 分段上下文条（与下方 5h / 7d 额度条同一套方块语言：7px 高、2px 间距） */
 .sc-seg-wrap {
   position: relative;
-  margin: 11px 0 7px;
+  margin: 13px 0 8px;
 }
 .sc-seg-bar {
   display: grid;
@@ -347,7 +372,7 @@ html, body {
 }
 .sc-seg-cell.cache {
   background: var(--sc-cache);
-  opacity: 0.78;
+  opacity: 0.85;
 }
 .sc-seg-cell.fresh {
   background: var(--sc-accent);
@@ -357,11 +382,11 @@ html, body {
 }
 .sc-tick {
   position: absolute;
-  top: -2px;
-  bottom: -2px;
+  top: -3px;
+  bottom: -3px;
   width: 1px;
   background: var(--sc-faint);
-  opacity: 0.55;
+  opacity: 0.6;
   pointer-events: none;
 }
 
@@ -376,7 +401,7 @@ html, body {
 .sc-prose-legend {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   font-size: 10.5px;
   color: var(--sc-faint);
   flex-shrink: 0;
@@ -386,13 +411,13 @@ html, body {
   width: 6px;
   height: 6px;
   border-radius: 1.5px;
-  margin-right: 3px;
-  vertical-align: middle;
+  margin-right: 4px;
+  vertical-align: 1px;
 }
 
-/* Section: Usage & Quotas */
+/* ── 通用区块：统一 16px 上下留白 + 发丝分割线 ───────────── */
 .sc-section {
-  padding: 15px 0;
+  padding: 16px 0;
   border-bottom: 1px solid var(--sc-rule);
 }
 .sc-section:last-of-type {
@@ -405,14 +430,32 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 10px;
+  min-height: 20px;
+  margin-bottom: 12px;
+}
+.sc-sec-head.solo {
+  margin-bottom: 0;
 }
 .sc-sec-title {
   font-family: var(--sc-font-serif);
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.3;
   color: var(--sc-fg);
   letter-spacing: 0.01em;
 }
+.sc-sec-stat {
+  font-family: var(--sc-font-mono);
+  font-size: 11px;
+  color: var(--sc-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sc-add { color: var(--sc-ok); }
+.sc-del { color: var(--sc-danger); }
+.sc-sec-stat .sc-add { margin-left: 7px; }
+.sc-sec-stat .sc-del,
+.sc-file-stat .sc-del { margin-left: 5px; }
+
 .sc-mini-tabs {
   display: inline-flex;
   gap: 2px;
@@ -422,29 +465,31 @@ html, body {
   border: none;
   color: var(--sc-faint);
   font-size: 10.5px;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 4px;
   cursor: pointer;
+  transition: color 0.14s, background 0.14s;
 }
 .sc-mini-tab:hover {
   color: var(--sc-fg);
 }
 .sc-mini-tab.active {
   color: var(--sc-fg-strong);
-  background: var(--sc-surface);
+  background: var(--sc-hover);
 }
 
-/* 3-col Usage Strip */
+/* ── 用量三列 ───────────────────────────────────────────── */
 .sc-usage-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-  margin-bottom: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
 }
 .sc-usage-col {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  min-width: 0;
 }
 .sc-usage-lbl {
   font-size: 10.5px;
@@ -454,6 +499,8 @@ html, body {
   font-family: var(--sc-font-mono);
   font-size: 15px;
   font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
   color: var(--sc-fg-strong);
   font-variant-numeric: tabular-nums;
 }
@@ -461,19 +508,24 @@ html, body {
   font-family: var(--sc-font-mono);
   font-size: 10px;
   color: var(--sc-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-/* Quota Rows — matched segmented mini-blocks */
+/*
+ * 5h / 7d 额度：两行共用一张 4 列网格（名称 / 方块条 / 余量 / 重置），
+ * 方块条吃满剩余宽度，右侧读数按两行中较宽者对齐，起止点与右缘都严格一致。
+ */
 .sc-quotas {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 6px;
+  row-gap: 9px;
 }
 .sc-q-row {
-  display: grid;
-  grid-template-columns: 46px 1fr 112px;
-  align-items: center;
-  gap: 8px;
+  display: contents;
 }
 .sc-q-name {
   font-size: 11px;
@@ -485,6 +537,7 @@ html, body {
   grid-template-columns: repeat(20, 1fr);
   gap: 2px;
   height: 7px;
+  margin: 0 4px;
 }
 .sc-q-cell {
   border-radius: 1.5px;
@@ -492,7 +545,7 @@ html, body {
 }
 .sc-q-cell.on {
   background: var(--sc-ok);
-  opacity: 0.88;
+  opacity: 0.78;
 }
 .sc-q-cell.warn {
   background: var(--sc-warn);
@@ -507,147 +560,274 @@ html, body {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   text-align: right;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
+.sc-q-val.warn { color: var(--sc-warn); }
+.sc-q-val.danger { color: var(--sc-danger); }
 .sc-q-reset {
+  font-family: var(--sc-font-mono);
   font-size: 10px;
   color: var(--sc-faint);
-  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-align: left;
 }
 .sc-q-empty {
   font-size: 11px;
   color: var(--sc-faint);
 }
+.sc-quotas > .sc-q-empty {
+  grid-column: 1 / -1;
+}
 
-/* Waiting Confirmations (cross-task prompt / permission alerts) */
+/* ── 其他任务等你确认：单层暖橘底，条目之间只用发丝线 ────── */
 .sc-wait-banner {
-  padding: 11px 0 12px;
+  padding: 14px 0;
   border-bottom: 1px solid var(--sc-rule);
 }
 .sc-wait-box {
-  background: var(--sc-accent-soft);
-  border: 1px solid var(--sc-accent-border);
-  border-radius: 8px;
-  padding: 9px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
+  background: var(--sc-accent-wash);
+  border: 1px solid var(--sc-accent-line);
+  border-radius: 9px;
+  padding: 9px 12px 0;
+  overflow: hidden;
 }
 .sc-wait-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 7px;
+  padding-bottom: 8px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--sc-accent);
+  letter-spacing: 0.02em;
+}
+.sc-wait-count {
+  font-family: var(--sc-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--sc-accent-soft);
+  font-variant-numeric: tabular-nums;
 }
 .sc-wait-item {
-  width: 100%;
-  background: rgba(0, 0, 0, 0.16);
-  border: 1px solid rgba(217, 119, 87, 0.22);
-  border-radius: 6px;
-  padding: 6px 8px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  cursor: pointer;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 10px;
+  width: calc(100% + 24px);
+  margin: 0 -12px;
+  padding: 9px 12px 11px;
+  background: transparent;
+  border: none;
+  border-top: 1px solid var(--sc-accent-line);
   color: var(--sc-fg);
   text-align: left;
-  transition: background 0.14s, border-color 0.14s;
-}
-html.light .sc-wait-item {
-  background: rgba(255, 255, 255, 0.65);
+  cursor: pointer;
+  transition: background 0.14s;
 }
 .sc-wait-item:hover {
-  background: rgba(217, 119, 87, 0.18);
-  border-color: var(--sc-accent-border);
+  background: var(--sc-accent-wash);
 }
-.sc-wait-info {
-  min-width: 0;
+.sc-wait-meta {
+  grid-column: 1;
+  grid-row: 1;
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--sc-muted);
+}
+.sc-wait-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--sc-accent);
+  background: var(--sc-accent-soft);
+  letter-spacing: 0.02em;
+}
+.sc-wait-loc {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sc-wait-go {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sc-accent);
+  white-space: nowrap;
+  transition: transform 0.14s;
+}
+.sc-wait-item:hover .sc-wait-go {
+  transform: translateX(2px);
 }
 .sc-wait-title {
-  font-size: 11.5px;
+  grid-column: 1 / -1;
+  margin-top: 6px;
+  font-size: 12.5px;
   font-weight: 600;
+  line-height: 1.45;
   color: var(--sc-fg-strong);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .sc-wait-reason {
-  font-size: 11px;
+  grid-column: 1 / -1;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--sc-muted);
-  white-space: nowrap;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
-.sc-wait-go {
-  flex-shrink: 0;
-  font-size: 11px;
-  color: var(--sc-accent);
-  font-weight: 600;
-}
+
 .sc-wait-calm {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.5px;
+  gap: 8px;
+  font-size: 11px;
   color: var(--sc-faint);
+}
+.sc-section-quiet .sc-sec-title {
+  color: var(--sc-muted);
 }
 .sc-wait-calm-ok {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-.sc-sec-stat {
+.sc-wait-calm-ok .sc-dot {
+  width: 6px;
+  height: 6px;
+  box-shadow: none;
+  opacity: 0.8;
+}
+
+/* ── 改动：文件数 + 总增删 + 精简清单 ───────────────────── */
+.sc-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0 -6px;
+}
+.sc-file-item {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 6px;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: var(--sc-fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.sc-file-item:hover {
+  background: var(--sc-hover);
+}
+.sc-file-code {
+  font-family: var(--sc-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-align: center;
+  color: var(--sc-warn);
+}
+.sc-file-code.A { color: var(--sc-ok); }
+.sc-file-code.D { color: var(--sc-danger); }
+.sc-file-code.R { color: var(--sc-cache); }
+.sc-file-path {
+  display: flex;
+  min-width: 0;
   font-family: var(--sc-font-mono);
   font-size: 11px;
-  color: var(--sc-muted);
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.sc-file-dir {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--sc-faint);
+}
+.sc-file-base {
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--sc-fg);
+}
+.sc-file-stat {
+  font-family: var(--sc-font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.sc-add { color: var(--sc-ok); }
-.sc-del { color: var(--sc-danger); margin-left: 4px; }
+.sc-file-more {
+  padding: 6px 6px 0;
+  font-size: 10.5px;
+  color: var(--sc-faint);
+}
 
-/* Todos */
+/* ── 待办：AI 步骤 + 个人随手记；空态只留一条安静的输入框 ── */
 .sc-group-cap {
   display: flex;
   align-items: center;
   justify-content: space-between;
   font-size: 10.5px;
   color: var(--sc-faint);
-  margin: 2px 0 6px;
+  margin: 0 0 6px;
 }
 .sc-todo-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin-bottom: 10px;
+  gap: 3px;
+  margin-bottom: 12px;
 }
 .sc-todo-row {
   display: flex;
   align-items: flex-start;
-  gap: 7px;
+  gap: 8px;
   font-size: 12px;
+  line-height: 1.55;
   color: var(--sc-fg);
   padding: 2px 0;
 }
 .sc-todo-row.done .sc-todo-txt {
   color: var(--sc-faint);
   text-decoration: line-through;
+  text-decoration-color: var(--sc-rule);
 }
 .sc-todo-check {
-  margin-top: 2px;
-  width: 14px;
-  height: 14px;
+  margin-top: 2.5px;
+  width: 13px;
+  height: 13px;
   border-radius: 3.5px;
   border: 1px solid var(--sc-faint);
   background: transparent;
   color: var(--sc-bg);
-  font-size: 9.5px;
+  font-size: 9px;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -657,6 +837,7 @@ html.light .sc-wait-item {
 .sc-todo-row.done .sc-todo-check {
   background: var(--sc-ok);
   border-color: var(--sc-ok);
+  opacity: 0.85;
 }
 .sc-todo-row.running .sc-todo-check {
   border-color: var(--sc-accent);
@@ -673,7 +854,7 @@ html.light .sc-wait-item {
   border: none;
   color: var(--sc-faint);
   font-size: 13px;
-  line-height: 1;
+  line-height: 1.4;
   padding: 0 3px;
   cursor: pointer;
   opacity: 0;
@@ -688,94 +869,28 @@ html.light .sc-wait-item {
 
 .sc-todo-form {
   display: flex;
-  gap: 6px;
-  margin-top: 8px;
 }
 .sc-todo-input {
   flex: 1;
   min-width: 0;
-  background: var(--sc-surface);
+  background: var(--sc-hover);
   border: 1px solid var(--sc-rule-soft);
-  border-radius: 6px;
+  border-radius: 7px;
   color: var(--sc-fg);
-  font-family: var(--sc-font-sans);
   font-size: 12px;
-  padding: 6px 9px;
+  padding: 7px 10px;
   outline: none;
   transition: border-color 0.14s, background 0.14s;
 }
+.sc-todo-input:hover {
+  border-color: var(--sc-rule);
+}
 .sc-todo-input:focus {
+  background: transparent;
   border-color: var(--sc-accent-border);
 }
 .sc-todo-input::placeholder {
   color: var(--sc-faint);
-}
-
-/* Changes Summary List (compact file +/- only) */
-.sc-git-headline {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 8px;
-  font-size: 12px;
-}
-.sc-git-nums {
-  font-family: var(--sc-font-mono);
-  font-size: 13px;
-  font-weight: 600;
-}
-.sc-file-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.sc-file-item {
-  width: 100%;
-  background: transparent;
-  border: none;
-  border-radius: 5px;
-  padding: 5px 6px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  cursor: pointer;
-  color: var(--sc-fg);
-  text-align: left;
-  transition: background 0.12s;
-}
-.sc-file-item:hover {
-  background: var(--sc-surface-hover);
-}
-.sc-file-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.sc-file-code {
-  font-family: var(--sc-font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  width: 13px;
-  text-align: center;
-  flex-shrink: 0;
-  color: var(--sc-warn);
-}
-.sc-file-code.A { color: var(--sc-ok); }
-.sc-file-code.D { color: var(--sc-danger); }
-.sc-file-path {
-  font-family: var(--sc-font-mono);
-  font-size: 11.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sc-file-stat {
-  font-family: var(--sc-font-mono);
-  font-size: 11px;
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
 }
 
 .sc-empty {
@@ -784,16 +899,16 @@ html.light .sc-wait-item {
   color: var(--sc-muted);
 }
 
-/* Session Switcher Drawer */
+/* ── 会话切换抽屉 ───────────────────────────────────────── */
 .sc-drawer {
-  margin-bottom: 12px;
+  margin-bottom: 14px;
   padding: 8px 10px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--sc-surface);
   border: 1px solid var(--sc-rule);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 .sc-drawer-head {
   display: flex;
@@ -815,10 +930,11 @@ html.light .sc-wait-item {
   gap: 8px;
   cursor: pointer;
   color: var(--sc-fg);
+  font-size: 12px;
   text-align: left;
 }
 .sc-sess-item:hover {
-  background: var(--sc-surface-hover);
+  background: var(--sc-hover);
 }
 .sc-sess-meta {
   font-family: var(--sc-font-mono);
