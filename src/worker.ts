@@ -1,5 +1,6 @@
 import path from 'node:path'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
+import { BotNeedsYouReader, focusBotChat } from './bots'
 import { emptyGitSnapshot, readGitChangesSummary } from './git-summary'
 import type {
   ActiveSessionSnapshot,
@@ -181,6 +182,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const disposables: Disposable[] = []
   const store = new TranscriptStore()
   const quotaReader = new QuotaReader()
+  const botReader = new BotNeedsYouReader()
 
   let settings: CockpitSettings = { ...DEFAULT_SETTINGS }
   let workspacesById = new Map<string, WorkspaceRecord>()
@@ -334,6 +336,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
     }
 
+    // Refresh Orca Bot `needs_you` items in background (10s TTL) so bot questions surface promptly
+    const botItems = botReader.getSnapshot()
+    void botReader.refresh(forceFull, now).then((nextBots) => {
+      if (!disposed && latestSnapshot && !pollInFlight) {
+        const prevSig = latestSnapshot.waitingConfirmations
+          .filter((w) => w.kind === 'bot')
+          .map((w) => `${w.id}:${w.updatedAt}`)
+          .join('|')
+        const nextSig = nextBots.map((w) => `${w.id}:${w.updatedAt}`).join('|')
+        if (prevSig !== nextSig) {
+          void pollAndBroadcast(false)
+        }
+      }
+    })
+
     // Refresh Git summary for focused workspace (throttled to 4s unless forced or workspace changed)
     if (forceFull || wsPathNorm !== lastGitPath || now - lastGitAt >= 4000) {
       cachedGit = await readGitChangesSummary(wsPath)
@@ -401,9 +418,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
 
       const effectiveState: RunState = hostAgent ? mapHostState(hostAgent.state) : metrics.effectiveState
+      const cleanHostTitle = (raw: string | null | undefined): string => {
+        const s = (raw || '').trim()
+        if (!s || s.startsWith('The saved chat history below provides context')) return ''
+        return s
+      }
       const title =
-        hostAgent?.title?.trim() ||
-        meta?.title?.trim() ||
+        cleanHostTitle(hostAgent?.title) ||
+        cleanHostTitle(meta?.title) ||
         parsed.title ||
         (parsed.agent === 'claude' ? 'Claude 会话' : parsed.agent === 'codex' ? 'Codex 会话' : 'Antigravity 会话')
 
@@ -505,6 +527,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const waitingConfirmations: WaitingConfirmationItem[] = []
     const seenWaitKeys = new Set<string>()
     const WAIT_RECENT_WINDOW_MS = 6 * 3600_000
+
+    // 0. Orca Bots items with status === 'needs_you'
+    for (const botItem of botItems) {
+      if (seenWaitKeys.has(botItem.id)) continue
+      seenWaitKeys.add(botItem.id)
+      waitingConfirmations.push(botItem)
+    }
 
     // 1. Real-time agent.status.changed waiting/blocked events across all workspaces
     for (const ev of liveEventWaitingByPane.values()) {
@@ -643,12 +672,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return (await pollAndBroadcast(false)) as unknown as never
     }),
     orca.panels.handle('cockpit.focusSession', async (input) => {
-      const rec = (input && typeof input === 'object' ? input : {}) as { terminalId?: unknown; workspaceId?: unknown; key?: unknown }
+      const rec = (input && typeof input === 'object' ? input : {}) as {
+        terminalId?: unknown
+        workspaceId?: unknown
+        key?: unknown
+        botId?: unknown
+        botChatId?: unknown
+      }
       if (typeof rec.key === 'string' && rec.key.trim()) {
         pinnedSessionKey = rec.key.trim()
       }
       try {
-        if (typeof rec.terminalId === 'string' && rec.terminalId) {
+        if (typeof rec.botId === 'string' && rec.botId) {
+          const opened = await focusBotChat(
+            rec.botId,
+            typeof rec.botChatId === 'string' && rec.botChatId ? rec.botChatId : null
+          )
+          if (!opened && typeof rec.workspaceId === 'string' && rec.workspaceId) {
+            await orca.host.call('workspace.open', { workspaceId: rec.workspaceId })
+          }
+        } else if (typeof rec.terminalId === 'string' && rec.terminalId) {
           await orca.host.call('terminal.focus', { terminalId: rec.terminalId })
         } else if (typeof rec.workspaceId === 'string' && rec.workspaceId) {
           await orca.host.call('workspace.open', { workspaceId: rec.workspaceId })

@@ -1,4 +1,5 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { parseBotList, parseBotNeedsYouItems } from './bots'
 import { resolveContextWindow } from './context-limits'
 import { parseNumstat, parsePorcelainZ } from './git-summary'
 import { fmtResetTime, fmtTokens } from './panel/app'
@@ -186,6 +187,62 @@ describe('session-cockpit core logic', () => {
     assert.equal(q.claude.session5h?.remainingPercent, 17)
     assert.equal(q.claude.weekly7d?.remainingPercent, 61)
     assert.equal(q.antigravity.session5h?.remainingPercent, 97)
+  })
+
+  test('parses Orca Bot needs_you items with decision question and skips snoozed ones', () => {
+    const now = 2_000_000
+    const bots = parseBotList({
+      ok: true,
+      result: { bots: [{ id: 'bot-1', name: 'HelperBot' }] }
+    })
+    assert.equal(bots.length, 1)
+
+    const items = parseBotNeedsYouItems(
+      bots[0],
+      {
+        ok: true,
+        result: {
+          items: [
+            {
+              uid: 'u1',
+              number: 10,
+              title: '检查测试包',
+              status: 'needs_you',
+              chat: { id: 'chat-1' },
+              question: {
+                gist: '备用摘要',
+                decisions: [{ question: '测试包收到并确认正常了吗？' }]
+              },
+              snoozedUntil: null,
+              updatedAt: now - 1000
+            },
+            {
+              uid: 'u2',
+              number: 11,
+              title: '稍后提醒项',
+              status: 'needs_you',
+              snoozedUntil: now + 60_000,
+              updatedAt: now
+            },
+            {
+              uid: 'u3',
+              number: 12,
+              title: '已完成项',
+              status: 'in_progress',
+              updatedAt: now
+            }
+          ]
+        }
+      },
+      now
+    )
+    assert.equal(items.length, 1)
+    assert.equal(items[0].kind, 'bot')
+    assert.equal(items[0].workspaceName, 'HelperBot')
+    assert.equal(items[0].title, '#10 检查测试包')
+    assert.equal(items[0].reason, '测试包收到并确认正常了吗？')
+    assert.equal(items[0].botId, 'bot-1')
+    assert.equal(items[0].botChatId, 'chat-1')
   })
 
   test('worker handles personal todos lifecycle and status bar update', async () => {

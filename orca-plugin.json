@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "session-cockpit",
   "name": "Session Cockpit",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Focused Orca sidebar & status-bar cockpit for Claude Code, Codex, and Antigravity: live context window bar, real-time tok/s, session/today/7d token usage, 5h/7d quotas, git +/- summary, todos, and cross-workspace confirmation alerts. Local read-only, zero network requests.",
   "author": {
     "name": "Sora",

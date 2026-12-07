@@ -138,13 +138,15 @@ export interface CockpitSettings {
 
 export interface WaitingConfirmationItem {
   id: string
-  kind: 'permission' | 'question' | 'plan'
+  kind: 'permission' | 'question' | 'plan' | 'bot'
   agent: AgentKind | null
   title: string
   workspaceName: string | null
   workspaceId: string | null
   terminalId: string | null
   sessionKey: string | null
+  botId?: string | null
+  botChatId?: string | null
   reason: string
   updatedAt: number
 }

@@ -229,7 +229,14 @@ function renderWaitingSection(snap: CockpitSnapshot, position: 'top' | 'bottom')
           </div>
           ${items
             .map((w) => {
-              const tag = w.kind === 'permission' ? '权限' : w.kind === 'plan' ? '方案' : '选择'
+              const tag =
+                w.kind === 'bot'
+                  ? 'Bot'
+                  : w.kind === 'permission'
+                    ? '权限'
+                    : w.kind === 'plan'
+                      ? '方案'
+                      : '选择'
               const loc = w.workspaceName && w.workspaceName !== w.title ? `${w.workspaceName} · ` : ''
               return `
                 <button
@@ -239,6 +246,8 @@ function renderWaitingSection(snap: CockpitSnapshot, position: 'top' | 'bottom')
                   data-wait-ws="${esc(w.workspaceId || '')}"
                   data-wait-term="${esc(w.terminalId || '')}"
                   data-wait-key="${esc(w.sessionKey || '')}"
+                  data-wait-bot="${esc(w.botId || '')}"
+                  data-wait-bot-chat="${esc(w.botChatId || '')}"
                 >
                   <span class="sc-wait-info">
                     <span class="sc-wait-title">[${tag}] ${esc(loc)}${esc(w.title)}</span>
@@ -469,12 +478,12 @@ function render(): void {
           <span class="sc-now-text"><b>等你回复</b>${s.currentStepText ? ` · ${esc(s.currentStepText)}` : ' · AI 已停下等待确认'}</span>
         </div>
       `
-    } else if (s.state === 'working') {
+    } else if (s.state === 'working' && s.aiTodos.length > 0 && s.currentStepText) {
       const doneCount = s.aiTodos.filter((t) => t.status === 'done').length
-      const stepLabel = s.aiTodos.length > 0 ? `第 ${Math.min(doneCount + 1, s.aiTodos.length)}/${s.aiTodos.length} 步 · ` : ''
+      const stepLabel = `第 ${Math.min(doneCount + 1, s.aiTodos.length)}/${s.aiTodos.length} 步 · `
       nowHtml = `
         <div class="sc-now-strip">
-          <span class="sc-now-text">${esc(stepLabel)}${esc(s.currentStepText || '正在生成回复中…')}</span>
+          <span class="sc-now-text">${esc(stepLabel)}${esc(s.currentStepText)}</span>
         </div>
       `
     }
@@ -563,8 +572,10 @@ function bindEvents(root: HTMLElement): void {
       const workspaceId = btn.dataset.waitWs || ''
       const terminalId = btn.dataset.waitTerm || ''
       const key = btn.dataset.waitKey || ''
+      const botId = btn.dataset.waitBot || ''
+      const botChatId = btn.dataset.waitBotChat || ''
       void window.orca.plugin
-        .request('cockpit.focusSession', { workspaceId, terminalId, key })
+        .request('cockpit.focusSession', { workspaceId, terminalId, key, botId, botChatId })
         .then((res) => {
           snapshot = res as unknown as CockpitSnapshot
           selectedQuotaProvider = null
