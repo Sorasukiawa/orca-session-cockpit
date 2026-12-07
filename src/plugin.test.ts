@@ -1,0 +1,319 @@
+import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { resolveContextWindow } from './context-limits'
+import { parseNumstat, parsePorcelainZ } from './git-summary'
+import { fmtResetTime, fmtTokens } from './panel/app'
+import { parseAccountListQuotas } from './quotas'
+import {
+  applyAntigravityLines,
+  applyClaudeLines,
+  applyCodexLines,
+  computeSessionMetrics,
+  createParsedSession,
+  TranscriptStore
+} from './transcripts'
+import * as workerMod from './worker'
+
+describe('session-cockpit core logic', () => {
+  test('resolves context windows accurately across Claude, Codex, and Antigravity', () => {
+    assert.equal(resolveContextWindow('claude', 'claude-opus-5-5', null, 260_000).maxTokens, 1_000_000)
+    assert.equal(resolveContextWindow('claude', 'claude-3-5-sonnet-20241022', null, 50_000).maxTokens, 200_000)
+    assert.equal(resolveContextWindow('codex', 'gpt-6.2-astra', 828_400, 105_000).maxTokens, 828_400)
+    assert.equal(resolveContextWindow('antigravity', 'gemini-4-neon-xhigh', null, 212_000).maxTokens, 1_000_000)
+  })
+
+  test('parses Claude context fill, TPS, and TodoWrite steps', () => {
+    const sess = createParsedSession({
+      agent: 'claude',
+      filePath: '/tmp/claude.jsonl',
+      sessionIdHint: 'c1',
+      mtimeMs: Date.now(),
+      sizeBytes: 100,
+      isSubagentHint: false
+    })
+    const t0 = new Date(Date.now() - 4000).toISOString()
+    const t1 = new Date(Date.now() - 2000).toISOString()
+    applyClaudeLines(sess, [
+      JSON.stringify({ type: 'user', timestamp: t0, cwd: '/repo', message: { content: '优化驾驶舱' } }),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: t1,
+        message: {
+          id: 'msg-1',
+          model: 'claude-opus-5-5',
+          stop_reason: 'tool_use',
+          content: [
+            {
+              type: 'tool_use',
+              name: 'TodoWrite',
+              input: {
+                todos: [
+                  { content: '实现解析器', status: 'completed' },
+                  { content: '接入面板', status: 'in_progress' }
+                ]
+              }
+            }
+          ],
+          usage: {
+            input_tokens: 1200,
+            cache_read_input_tokens: 250_000,
+            cache_creation_input_tokens: 800,
+            output_tokens: 160
+          }
+        }
+      })
+    ])
+    const m = computeSessionMetrics(sess, Date.now())
+    assert.equal(m.contextUsed, 252_000)
+    assert.equal(m.contextMax, 1_000_000)
+    assert.equal(m.contextPercent, 25)
+    assert.equal(m.liveTps, 80)
+    assert.equal(sess.aiTodos.length, 2)
+    assert.equal(sess.aiTodos[0].status, 'done')
+    assert.equal(sess.aiTodos[1].status, 'in_progress')
+  })
+
+  test('parses Codex explicit context window, cached input without double counting, and update_plan', () => {
+    const sess = createParsedSession({
+      agent: 'codex',
+      filePath: '/tmp/codex.jsonl',
+      sessionIdHint: 'x1',
+      mtimeMs: Date.now(),
+      sizeBytes: 100,
+      isSubagentHint: false
+    })
+    const t0 = new Date(Date.now() - 3000).toISOString()
+    const t1 = new Date(Date.now() - 1000).toISOString()
+    applyCodexLines(sess, [
+      JSON.stringify({ type: 'turn_context', timestamp: t0, payload: { cwd: '/repo', model: 'gpt-6.2-astra' } }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: t0,
+        payload: {
+          type: 'function_call',
+          name: 'update_plan',
+          arguments: JSON.stringify({ plan: [{ step: '检查接口', status: 'in_progress' }] })
+        }
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: t1,
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 828_400,
+            total_token_usage: { total_tokens: 106_000 },
+            last_token_usage: {
+              input_tokens: 105_709,
+              cached_input_tokens: 105_600,
+              cache_write_input_tokens: 0,
+              output_tokens: 200,
+              reasoning_output_tokens: 40
+            }
+          }
+        }
+      })
+    ])
+    const m = computeSessionMetrics(sess, Date.now())
+    assert.equal(m.contextUsed, 105_709)
+    assert.equal(m.contextMax, 828_400)
+    assert.equal(m.contextPercent, 13)
+    assert.equal(m.liveTps, 100)
+    assert.equal(sess.aiTodos.length, 1)
+    assert.equal(sess.aiTodos[0].text, '检查接口')
+  })
+
+  test('parses Antigravity context fill and update_steps', () => {
+    const sess = createParsedSession({
+      agent: 'antigravity',
+      filePath: '/tmp/transcript.jsonl',
+      sessionIdHint: 'ag1',
+      mtimeMs: Date.now(),
+      sizeBytes: 100,
+      isSubagentHint: false
+    })
+    const t0 = new Date(Date.now() - 5000).toISOString()
+    const t1 = new Date(Date.now() - 2000).toISOString()
+    applyAntigravityLines(sess, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: t0, content: 'Command Working Directory: /repo\n做一个插件' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: t1,
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 18_000,
+        cache_read_tokens: 192_000,
+        output_tokens: 600,
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: { steps: [{ title: '核对接口', status: 'done' }, { title: '写面板', status: 'in_progress' }] }
+          }
+        ]
+      })
+    ])
+    const m = computeSessionMetrics(sess, Date.now())
+    assert.equal(m.contextUsed, 210_000)
+    assert.equal(m.contextMax, 1_000_000)
+    assert.equal(m.contextPercent, 21)
+    assert.equal(sess.aiTodos.length, 2)
+    assert.equal(sess.aiTodos[1].text, '写面板')
+  })
+
+  test('parses git porcelain and numstat accurately', () => {
+    const porcelain = '## main...origin/main\0 M src/a.ts\0A  src/b.ts\0?? notes.md\0'
+    const parsed = parsePorcelainZ(porcelain)
+    assert.equal(parsed.branch, 'main')
+    assert.equal(parsed.entries.length, 3)
+    assert.equal(parsed.entries[1].staged, true)
+    assert.equal(parsed.entries[2].untracked, true)
+
+    const stats = parseNumstat('12\t4\tsrc/a.ts\n30\t0\tsrc/b.ts\n')
+    assert.deepEqual(stats.get('src/a.ts'), { added: 12, deleted: 4 })
+    assert.deepEqual(stats.get('src/b.ts'), { added: 30, deleted: 0 })
+  })
+
+  test('parses Orca account list quotas cleanly', () => {
+    const q = parseAccountListQuotas({
+      ok: true,
+      result: {
+        rateLimits: {
+          claude: { status: 'ok', session: { usedPercent: 83 }, weekly: { usedPercent: 39 } },
+          antigravity: { status: 'ok', session: { usedPercent: 3 }, weekly: { usedPercent: 26 } }
+        }
+      }
+    })
+    assert.equal(q.claude.session5h?.remainingPercent, 17)
+    assert.equal(q.claude.weekly7d?.remainingPercent, 61)
+    assert.equal(q.antigravity.session5h?.remainingPercent, 97)
+  })
+
+  test('worker handles personal todos lifecycle and status bar update', async () => {
+    const host = mockHost({
+      results: {
+        'workspace.list': { workspaces: [{ id: 'ws-1', kind: 'folder', name: '日常助理', path: '/tmp/nonexistent-ws', branch: null, hostId: 'local' }], truncated: false },
+        'workspace.readContext': { workspaceId: 'ws-1', branch: '', displayName: '日常助理', terminals: [] },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(workerMod, { host })
+    try {
+      const added = (await worker.request('cockpit.todoAdd', { text: '测试随手待办' })) as { personalTodos: Array<{ id: string; text: string; done: boolean }> }
+      assert.equal(added.personalTodos.length, 1)
+      assert.equal(added.personalTodos[0].text, '测试随手待办')
+      assert.equal(added.personalTodos[0].done, false)
+
+      const toggled = (await worker.request('cockpit.todoToggle', { id: added.personalTodos[0].id })) as { personalTodos: Array<{ done: boolean }> }
+      assert.equal(toggled.personalTodos[0].done, true)
+
+      const cleared = (await worker.request('cockpit.todoClearDone')) as { personalTodos: unknown[] }
+      assert.equal(cleared.personalTodos.length, 0)
+
+      // Emit waiting event from another workspace and verify cross-task confirmation prompt
+      await worker.emit('agent.status.changed', {
+        workspaceId: 'ws-other',
+        paneKey: 'pane-2',
+        terminalId: 'term-2',
+        title: '后台重构任务',
+        state: 'waiting',
+        receivedAt: Date.now()
+      })
+      const snapWithWait = (await worker.request('cockpit.get')) as {
+        waitingConfirmations: Array<{ title: string; kind: string; terminalId: string | null }>
+      }
+      assert.ok(snapWithWait.waitingConfirmations.some((w) => w.title === '后台重构任务' && w.terminalId === 'term-2'))
+
+      // Once that pane returns to working, confirmation alert clears
+      await worker.emit('agent.status.changed', {
+        workspaceId: 'ws-other',
+        paneKey: 'pane-2',
+        terminalId: 'term-2',
+        title: '后台重构任务',
+        state: 'working',
+        receivedAt: Date.now()
+      })
+      const snapCleared = (await worker.request('cockpit.get')) as {
+        waitingConfirmations: Array<{ title: string }>
+      }
+      assert.equal(snapCleared.waitingConfirmations.some((w) => w.title === '后台重构任务'), false)
+      assert.equal(worker.refusals.length, 0)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('extracts waiting confirmation question and clears after user replies', () => {
+    const sess = createParsedSession({
+      agent: 'claude',
+      filePath: '/tmp/claude-ask.jsonl',
+      sessionIdHint: 'ask1',
+      mtimeMs: Date.now(),
+      sizeBytes: 100,
+      isSubagentHint: false
+    })
+    applyClaudeLines(sess, [
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date().toISOString(),
+        message: {
+          id: 'm1',
+          model: 'claude-opus-5-5',
+          stop_reason: 'tool_use',
+          content: [
+            {
+              type: 'tool_use',
+              name: 'AskUserQuestion',
+              input: { questions: [{ question: '要保留旧配置还是直接覆盖？' }] }
+            }
+          ]
+        }
+      })
+    ])
+    assert.equal(sess.state, 'waiting')
+    assert.equal(sess.waitingKind, 'question')
+    assert.equal(sess.waitingReason, '要保留旧配置还是直接覆盖？')
+
+    applyClaudeLines(sess, [
+      JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { content: '直接覆盖' } })
+    ])
+    assert.equal(sess.state, 'working')
+    assert.equal(sess.waitingReason, null)
+  })
+
+  test('panel module compiles cleanly and formats token totals and reset times concisely', () => {
+    assert.equal(fmtTokens(0), '0')
+    assert.equal(fmtTokens(950), '950')
+    assert.equal(fmtTokens(118_400), '118K')
+    assert.equal(fmtTokens(1_000_000), '1M')
+    assert.equal(fmtTokens(4_280_000), '4.28M')
+    assert.equal(fmtTokens(48_600_000), '48.6M')
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0)
+    assert.equal(
+      fmtResetTime({ usedPercent: 2, remainingPercent: 98, resetsAt: now + 4 * 3600_000 + 45 * 60_000, resetDescription: null }, now),
+      '4h45m'
+    )
+    assert.equal(
+      fmtResetTime({ usedPercent: 40, remainingPercent: 60, resetsAt: null, resetDescription: 'Sun 7:00 PM' }, now),
+      '周日7:00PM'
+    )
+  })
+
+  test('live local transcript hot scan completes rapidly with valid context ratios', () => {
+    const store = new TranscriptStore()
+    try {
+      const t0 = Date.now()
+      const sessions = store.refresh(true)
+      const elapsedMs = Date.now() - t0
+      assert.ok(elapsedMs < 5000, `hot scan took too long: ${elapsedMs}ms`)
+      for (const s of sessions.slice(0, 10)) {
+        const m = computeSessionMetrics(s)
+        assert.ok(m.contextPercent >= 0 && m.contextPercent <= 100)
+        assert.ok(m.contextMax >= 32_000)
+      }
+    } finally {
+      store.stop()
+    }
+  })
+})

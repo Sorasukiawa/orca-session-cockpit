@@ -1,0 +1,111 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "session-cockpit",
+  "name": "Session Cockpit",
+  "version": "1.0.0",
+  "description": "Focused Orca sidebar & status-bar cockpit for Claude Code, Codex, and Antigravity: live context window bar, real-time tok/s, session/today/7d token usage, 5h/7d quotas, git +/- summary, todos, and cross-workspace confirmation alerts. Local read-only, zero network requests.",
+  "author": {
+    "name": "Sora",
+    "url": "https://github.com/Sorasukiawa"
+  },
+  "repository": "https://github.com/Sorasukiawa/orca-session-cockpit",
+  "homepage": "https://github.com/Sorasukiawa/orca-session-cockpit",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Session Cockpit sidebar for Orca showing live context window, tok/s, usage, 5h/7d quotas, git changes, and todos."
+  },
+  "screenshots": [
+    {
+      "path": "assets/cockpit-active.png",
+      "alt": "Session Cockpit sidebar in dark and light themes showing live context fill, generation speed, token usage, 5h/7d segmented quotas, git +/- summary, and todos",
+      "caption": "实时上下文、tok/s、用量额度、改动与待办 / Live Context, Speed, Quotas, Changes & Todos",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/cockpit-alerts.png",
+      "alt": "Session Cockpit alerting when another workspace needs user confirmation and when context approaches compaction threshold",
+      "caption": "跨任务待确认提醒与临近压缩预警 / Cross-Workspace Confirmation & Compaction Alerts",
+      "theme": "dark"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "cockpit",
+        "title": "会话驾驶舱",
+        "icon": "gauge",
+        "entry": "src/panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "sessionCockpit.refresh",
+        "title": "会话驾驶舱：立即刷新",
+        "when": "global"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "agent.status.changed" }
+    ],
+    "settings": [
+      {
+        "key": "pollSeconds",
+        "title": "实时刷新间隔（秒）",
+        "description": "轮询本机会话日志与当前工作区改动的间隔秒数。",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 10
+      },
+      {
+        "key": "warnContextPercent",
+        "title": "上下文留意阈值（%）",
+        "description": "当前上下文占用达到该百分比后转为暖橘留意状态。",
+        "type": "integer",
+        "default": 75,
+        "minimum": 50,
+        "maximum": 95
+      },
+      {
+        "key": "compactContextPercent",
+        "title": "临近压缩提醒阈值（%）",
+        "description": "当前上下文占用达到该百分比后在顶部和底栏高亮提醒压缩。",
+        "type": "integer",
+        "default": 88,
+        "minimum": 60,
+        "maximum": 98
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "驾驶舱",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "当前上下文进度、实时 tok/s 与工作区改动统计",
+        "command": "sessionCockpit.refresh"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "history:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}
