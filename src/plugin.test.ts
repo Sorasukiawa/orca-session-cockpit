@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { parseBotList, parseBotNeedsYouItems } from './bots'
 import { resolveContextWindow } from './context-limits'
@@ -5,12 +8,15 @@ import { parseNumstat, parsePorcelainZ } from './git-summary'
 import { fmtResetTime, fmtTokens } from './panel/app'
 import { parseAccountListQuotas } from './quotas'
 import {
+  addTurnToDetail,
   applyAntigravityLines,
   applyClaudeLines,
   applyCodexLines,
   cleanHostTitle,
   computeSessionMetrics,
   createParsedSession,
+  DISCOVERY_TTL_MS,
+  emptyTokenDetail,
   extractUserTitle,
   TranscriptStore
 } from './transcripts'
@@ -452,11 +458,11 @@ describe('session-cockpit core logic', () => {
     )
   })
 
-  test('live local transcript hot scan completes rapidly with valid context ratios', () => {
+  test('live local transcript hot scan completes rapidly with valid context ratios', async () => {
     const store = new TranscriptStore()
     try {
       const t0 = Date.now()
-      const sessions = store.refresh(true)
+      const sessions = await store.refresh(true)
       const elapsedMs = Date.now() - t0
       assert.ok(elapsedMs < 5000, `hot scan took too long: ${elapsedMs}ms`)
       for (const s of sessions.slice(0, 10)) {
@@ -466,6 +472,642 @@ describe('session-cockpit core logic', () => {
       }
     } finally {
       store.stop()
+    }
+  })
+
+  test('discovery TTL and directory mtime cache skip unchanged subtrees and noisy Antigravity step dirs', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ttl-cache-'))
+    const now = Date.now()
+    const dt = new Date(now)
+    const y = String(dt.getFullYear())
+    const m = String(dt.getMonth() + 1).padStart(2, '0')
+    const d = String(dt.getDate()).padStart(2, '0')
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'))
+
+    try {
+      // Claude fixture
+      const claudeProj = path.join(tmp, '.claude', 'projects', '-tmp-demo')
+      fs.mkdirSync(claudeProj, { recursive: true })
+      fs.writeFileSync(
+        path.join(claudeProj, 'c-cache-1.jsonl'),
+        [
+          JSON.stringify({ type: 'user', timestamp: new Date(now - 5000).toISOString(), cwd: '/tmp/demo', message: { content: '缓存测试' } }),
+          JSON.stringify({
+            type: 'assistant',
+            timestamp: new Date(now - 2000).toISOString(),
+            message: { id: 'm1', model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 1000, cache_read_input_tokens: 9000, output_tokens: 120 } }
+          })
+        ].join('\n') + '\n'
+      )
+
+      // Codex fixture + session_index.jsonl (must be ignored)
+      const codexDay = path.join(tmp, '.codex', 'sessions', y, m, d)
+      fs.mkdirSync(codexDay, { recursive: true })
+      fs.writeFileSync(path.join(codexDay, 'session_index.jsonl'), '{"id":"idx","title":"ignored"}\n')
+      fs.writeFileSync(
+        path.join(codexDay, 'rollout-2026-01-01T00-00-00-11111111-2222-3333-4444-555555555555.jsonl'),
+        [
+          JSON.stringify({ timestamp: new Date(now - 4000).toISOString(), type: 'session_meta', payload: { id: '11111111-2222-3333-4444-555555555555', cwd: '/tmp/demo' } }),
+          JSON.stringify({
+            timestamp: new Date(now - 1000).toISOString(),
+            type: 'event_msg',
+            payload: {
+              type: 'token_count',
+              info: {
+                model_context_window: 400_000,
+                total_token_usage: { input_tokens: 5000, cached_input_tokens: 4000, output_tokens: 100, total_tokens: 5100 },
+                last_token_usage: { input_tokens: 5000, cached_input_tokens: 4000, output_tokens: 100, total_tokens: 5100 }
+              }
+            }
+          })
+        ].join('\n') + '\n'
+      )
+
+      // Antigravity fixture with 30 noisy steps/ and scratch/ dirs that must NOT be recursively walked
+      const agConv = path.join(tmp, '.gemini', 'antigravity', 'brain', 'conv-cache-1')
+      fs.mkdirSync(path.join(agConv, '.system_generated', 'logs'), { recursive: true })
+      fs.mkdirSync(path.join(agConv, 'scratch'), { recursive: true })
+      for (let i = 0; i < 30; i++) {
+        fs.mkdirSync(path.join(agConv, '.system_generated', 'steps', `step-${i}`), { recursive: true })
+      }
+      fs.writeFileSync(
+        path.join(agConv, '.system_generated', 'logs', 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(now - 4000).toISOString(), content: 'Command Working Directory: /tmp/demo\nAGY测试' }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(now - 1000).toISOString(), status: 'DONE', model: 'gemini-4-neon-high', input_tokens: 2000, cache_read_tokens: 18000, output_tokens: 200 })
+        ].join('\n') + '\n'
+      )
+
+      assert.ok(DISCOVERY_TTL_MS >= 60_000, `DISCOVERY_TTL_MS should be >= 60s, got ${DISCOVERY_TTL_MS}`)
+
+      const s1 = await store.refresh(true, now)
+      assert.equal(s1.length, 3)
+      const st1 = store.getStats()
+      assert.equal(st1.discoveryRuns, 1)
+      // Must not have descended into the 30 steps/ subdirs
+      assert.ok(st1.dirReaddirCount < 20, `expected < 20 readdirs, got ${st1.dirReaddirCount}`)
+
+      // Within TTL: no full discovery re-run
+      await store.refresh(false, now + 30_000)
+      const st2 = store.getStats()
+      assert.equal(st2.discoveryRuns, 1)
+
+      // After TTL with unchanged directories: hits dir mtime cache with zero new readdirs
+      await store.refresh(false, now + DISCOVERY_TTL_MS + 5_000)
+      const st3 = store.getStats()
+      assert.equal(st3.discoveryRuns, 2)
+      assert.ok(st3.dirCacheHits > st2.dirCacheHits, 'expected directory mtime cache hits after TTL')
+      assert.equal(st3.dirReaddirCount, st1.dirReaddirCount, 'expected zero new readdirs for unchanged directories')
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('hot-dir probe discovers newly created sessions before TTL expires and reads appends incrementally', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-hot-new-'))
+    const now = Date.now()
+    const dt = new Date(now)
+    const y = String(dt.getFullYear())
+    const m = String(dt.getMonth() + 1).padStart(2, '0')
+    const d = String(dt.getDate()).padStart(2, '0')
+
+    const focusedWs = '/tmp/active-project'
+    const claudeProj = path.join(tmp, '.claude', 'projects', '-tmp-active-project')
+    const codexDay = path.join(tmp, '.codex', 'sessions', y, m, d)
+    const agBrain = path.join(tmp, '.gemini', 'antigravity', 'brain')
+    fs.mkdirSync(claudeProj, { recursive: true })
+    fs.mkdirSync(codexDay, { recursive: true })
+    fs.mkdirSync(agBrain, { recursive: true })
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      discoveryTtlMs: 120_000,
+      hotDirProbeMs: 1_000
+    })
+
+    try {
+      const initial = await store.refresh(true, now, undefined, focusedWs)
+      assert.equal(initial.length, 0)
+      assert.equal(store.getStats().discoveryRuns, 1)
+
+      // Ensure filesystem directory mtime advances cleanly on coarse-mtime filesystems
+      const bumpTime = new Date(now + 2_000)
+      const claudeFile = path.join(claudeProj, 'fresh-claude.jsonl')
+      fs.writeFileSync(
+        claudeFile,
+        [
+          JSON.stringify({ type: 'user', timestamp: new Date(now + 1000).toISOString(), cwd: focusedWs, message: { content: '新会话发现' } }),
+          JSON.stringify({
+            type: 'assistant',
+            timestamp: new Date(now + 1500).toISOString(),
+            message: { id: 'fc-1', model: 'claude-opus-5-5', stop_reason: 'tool_use', usage: { input_tokens: 500, cache_read_input_tokens: 10_000, output_tokens: 100 } }
+          })
+        ].join('\n') + '\n'
+      )
+      fs.utimesSync(claudeProj, bumpTime, bumpTime)
+
+      const codexFile = path.join(codexDay, 'rollout-2026-01-01T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl')
+      fs.writeFileSync(
+        codexFile,
+        [
+          JSON.stringify({ timestamp: new Date(now + 1000).toISOString(), type: 'session_meta', payload: { id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', cwd: focusedWs } }),
+          JSON.stringify({
+            timestamp: new Date(now + 1600).toISOString(),
+            type: 'event_msg',
+            payload: {
+              type: 'token_count',
+              info: {
+                model_context_window: 400_000,
+                total_token_usage: { input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 150, total_tokens: 8150 },
+                last_token_usage: { input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 150, total_tokens: 8150 }
+              }
+            }
+          })
+        ].join('\n') + '\n'
+      )
+      fs.utimesSync(codexDay, bumpTime, bumpTime)
+
+      const agConvLogs = path.join(agBrain, 'fresh-ag-conv', '.system_generated', 'logs')
+      fs.mkdirSync(agConvLogs, { recursive: true })
+      fs.writeFileSync(
+        path.join(agConvLogs, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(now + 1000).toISOString(), content: `Command Working Directory: ${focusedWs}\n新AGY对话` }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(now + 1700).toISOString(), status: 'DONE', model: 'gemini-4-neon-high', input_tokens: 1500, cache_read_tokens: 15_000, output_tokens: 200 })
+        ].join('\n') + '\n'
+      )
+      fs.utimesSync(agBrain, bumpTime, bumpTime)
+
+      // Refresh well before 120s TTL expires -> hot-dir probe should find all 3 immediately
+      const found = await store.refresh(false, now + 5_000, undefined, focusedWs)
+      assert.equal(store.getStats().discoveryRuns, 1, 'should not run full discovery before TTL')
+      assert.ok(store.getStats().hotDirHits >= 1)
+      assert.equal(found.length, 3)
+
+      const claudeSess = found.find((s) => s.agent === 'claude')
+      assert.ok(claudeSess)
+      assert.equal(claudeSess?.title, '新会话发现')
+      assert.equal(claudeSess?.contextUsed, 10_500)
+      const bytesBeforeAppend = store.getStats().bytesReadTotal
+
+      // Append one more turn and verify incremental read reads ONLY the appended bytes
+      const appendLine =
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(now + 6_500).toISOString(),
+          message: { id: 'fc-2', model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 800, cache_read_input_tokens: 12_000, output_tokens: 250 } }
+        }) + '\n'
+      fs.appendFileSync(claudeFile, appendLine)
+      const afterAppend = await store.refresh(false, now + 7_000, undefined, focusedWs)
+      const updatedClaude = afterAppend.find((s) => s.agent === 'claude')!
+      assert.equal(updatedClaude.contextUsed, 12_800)
+      assert.equal(updatedClaude.turns.size, 2)
+      assert.equal(updatedClaude.byteOffset, fs.statSync(claudeFile).size)
+      assert.equal(
+        store.getStats().bytesReadTotal - bytesBeforeAppend,
+        Buffer.byteLength(appendLine, 'utf8'),
+        'incremental append should only read newly appended bytes'
+      )
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('large Codex file uses Head+Tail window, skips oversize junk lines, splits midnight usage accurately, and appends incrementally', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-large-codex-'))
+    const now = Date.now()
+    const midnight = new Date(now)
+    midnight.setHours(0, 0, 0, 0)
+    const midnightMs = midnight.getTime()
+    // Ensure "now" is at least 10 minutes past midnight for the test clock
+    const testNow = Math.max(now, midnightMs + 3_600_000)
+    const dt = new Date(testNow)
+    const codexDay = path.join(
+      tmp,
+      '.codex',
+      'sessions',
+      String(dt.getFullYear()),
+      String(dt.getMonth() + 1).padStart(2, '0'),
+      String(dt.getDate()).padStart(2, '0')
+    )
+    fs.mkdirSync(codexDay, { recursive: true })
+    const filePath = path.join(
+      codexDay,
+      'rollout-2026-12-28T00-00-00-01a2b0df-ee3e-7020-af5c-6b2d41842ae4_01a2bbc4-25f6-74d3-981b-15fbda9993ef.jsonl'
+    )
+
+    // Pre-continuation cumulative baseline (must NOT be counted toward this file's tokens)
+    let cumIn = 100_000
+    let cumCache = 80_000
+    let cumOut = 2_000
+    let cumReason = 400
+    let expectedTotal = 0
+    let expectedYesterday = 0
+    let expectedToday = 0
+
+    const lines: string[] = []
+    const makeTc = (tsMs: number, input: number, cached: number, output: number, reasoning: number): string => {
+      cumIn += input
+      cumCache += cached
+      cumOut += output
+      cumReason += reasoning
+      const turnTotal = input + output
+      expectedTotal += turnTotal
+      if (tsMs < midnightMs) expectedYesterday += turnTotal
+      else expectedToday += turnTotal
+      return JSON.stringify({
+        timestamp: new Date(tsMs).toISOString(),
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 828_400,
+            last_usage_includes_reasoning: true,
+            total_token_usage: {
+              input_tokens: cumIn,
+              cached_input_tokens: cumCache,
+              cache_write_input_tokens: 0,
+              output_tokens: cumOut,
+              reasoning_output_tokens: cumReason,
+              total_tokens: cumIn + cumOut
+            },
+            last_token_usage: {
+              input_tokens: input,
+              cached_input_tokens: cached,
+              cache_write_input_tokens: 0,
+              output_tokens: output,
+              reasoning_output_tokens: reasoning,
+              total_tokens: turnTotal
+            }
+          }
+        }
+      })
+    }
+
+    const junkPayload = 'x'.repeat(18_000)
+    const makeJunk = (tsMs: number): string =>
+      JSON.stringify({
+        timestamp: new Date(tsMs).toISOString(),
+        type: 'response_item',
+        payload: { type: 'custom_tool_call_output', output: junkPayload }
+      })
+
+    // Head: session_meta, turn_context, user title, first token_count (yesterday)
+    const tStart = midnightMs - 4 * 3600_000
+    lines.push(JSON.stringify({ timestamp: new Date(tStart).toISOString(), type: 'session_meta', payload: { id: '01a2b0df-ee3e-7020-af5c-6b2d41842ae4', cwd: '/tmp/codex-big' } }))
+    lines.push(JSON.stringify({ timestamp: new Date(tStart + 1000).toISOString(), type: 'turn_context', payload: { cwd: '/tmp/codex-big', model: 'gpt-6.3-astra', effort: 'high' } }))
+    lines.push(JSON.stringify({ timestamp: new Date(tStart + 2000).toISOString(), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '大文件尾部解析验证' }] } }))
+    lines.push(makeTc(tStart + 5000, 10_000, 8_000, 300, 50))
+
+    // Middle before midnight (with oversize junk lines > maxLineBytes=8KB)
+    for (let i = 0; i < 16; i++) {
+      const ts = midnightMs - (3.5 - i * 0.2) * 3600_000
+      lines.push(makeJunk(ts - 1000))
+      lines.push(makeTc(ts, 12_000, 10_000, 200, 40))
+    }
+
+    // Middle after midnight (today)
+    for (let i = 0; i < 16; i++) {
+      const ts = midnightMs + (i + 1) * 120_000
+      lines.push(makeJunk(ts - 1000))
+      lines.push(makeTc(ts, 15_000, 13_000, 250, 50))
+    }
+
+    // Tail: update_plan + final token_count + task_complete
+    lines.push(
+      JSON.stringify({
+        timestamp: new Date(testNow - 5_000).toISOString(),
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          name: 'update_plan',
+          arguments: JSON.stringify({
+            plan: [
+              { step: '目录缓存', status: 'completed' },
+              { step: '尾部窗口', status: 'in_progress' }
+            ]
+          })
+        }
+      })
+    )
+    lines.push(makeTc(testNow - 2_000, 48_000, 45_000, 400, 80))
+    lines.push(JSON.stringify({ timestamp: new Date(testNow - 1_000).toISOString(), type: 'event_msg', payload: { type: 'task_complete' } }))
+
+    fs.writeFileSync(filePath, lines.join('\n') + '\n')
+    const fileSize = fs.statSync(filePath).size
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      largeFileThresholdBytes: 32 * 1024,
+      headWindowBytes: 8 * 1024,
+      tailWindowBytes: 16 * 1024,
+      maxLineBytes: 8 * 1024
+    })
+
+    try {
+      const sessions = await store.refresh(true, testNow)
+      assert.equal(sessions.length, 1)
+      const sess = sessions[0]
+      const stats = store.getStats()
+      assert.equal(stats.tailWindowedReads, 1)
+      assert.ok(stats.bytesReadTotal < fileSize, `expected bytesRead (${stats.bytesReadTotal}) < fileSize (${fileSize})`)
+      assert.equal(sess.title, '大文件尾部解析验证')
+      assert.equal(sess.cwd, '/tmp/codex-big')
+      assert.equal(sess.model, 'gpt-6.3-astra')
+      assert.equal(sess.state, 'done')
+      assert.equal(sess.aiTodos.length, 2)
+
+      const m = computeSessionMetrics(sess, testNow)
+      assert.equal(m.contextUsed, 48_000)
+      assert.equal(m.contextMax, 828_400)
+      assert.equal(m.sessionUsage.total, expectedTotal)
+
+      const todayDetail = emptyTokenDetail()
+      const weekDetail = emptyTokenDetail()
+      for (const t of sess.turns.values()) {
+        if (t.endMs >= testNow - 7 * 24 * 3600_000) {
+          addTurnToDetail(weekDetail, t)
+          if (t.endMs >= midnightMs) addTurnToDetail(todayDetail, t)
+        }
+      }
+      assert.equal(weekDetail.total, expectedTotal)
+      assert.equal(todayDetail.total, expectedToday)
+      assert.equal(weekDetail.total - todayDetail.total, expectedYesterday)
+
+      // Append a brand-new live turn and verify exact incremental delta
+      const nextLine = makeTc(testNow + 1_500, 52_000, 50_000, 500, 100) + '\n'
+      fs.appendFileSync(filePath, nextLine)
+      await store.refresh(false, testNow + 2_000)
+      const mAfter = computeSessionMetrics(sess, testNow + 2_000)
+      assert.equal(mAfter.contextUsed, 52_000)
+      assert.equal(mAfter.sessionUsage.total, expectedTotal)
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('large Codex file adaptive tail fallback recovers context behind huge EOF tool output', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-codex-fallback-'))
+    const now = Date.now()
+    const dt = new Date(now)
+    const codexDay = path.join(
+      tmp,
+      '.codex',
+      'sessions',
+      String(dt.getFullYear()),
+      String(dt.getMonth() + 1).padStart(2, '0'),
+      String(dt.getDate()).padStart(2, '0')
+    )
+    fs.mkdirSync(codexDay, { recursive: true })
+    const filePath = path.join(codexDay, 'rollout-2026-12-28T01-00-00-bbbbbbbb-cccc-dddd-eeee-ffffffffffff.jsonl')
+
+    const lines = [
+      JSON.stringify({ timestamp: new Date(now - 60_000).toISOString(), type: 'session_meta', payload: { id: 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff', cwd: '/tmp/fb' } }),
+      JSON.stringify({ timestamp: new Date(now - 59_000).toISOString(), type: 'turn_context', payload: { cwd: '/tmp/fb', model: 'gpt-6.2-astra' } }),
+      JSON.stringify({
+        timestamp: new Date(now - 58_000).toISOString(),
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 828_400,
+            total_token_usage: { input_tokens: 20_000, cached_input_tokens: 18_000, output_tokens: 200, total_tokens: 20_200 },
+            last_token_usage: { input_tokens: 20_000, cached_input_tokens: 18_000, output_tokens: 200, total_tokens: 20_200 }
+          }
+        }
+      }),
+      // Padding before final turn
+      JSON.stringify({ timestamp: new Date(now - 30_000).toISOString(), type: 'event_msg', payload: { type: 'item_completed', data: 'a'.repeat(40_000) } }),
+      // Final token_count sits ~45KB before EOF (outside initial 16KB tail window)
+      JSON.stringify({
+        timestamp: new Date(now - 5_000).toISOString(),
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 828_400,
+            total_token_usage: { input_tokens: 90_000, cached_input_tokens: 85_000, output_tokens: 500, total_tokens: 90_500 },
+            last_token_usage: { input_tokens: 70_000, cached_input_tokens: 67_000, output_tokens: 300, total_tokens: 70_300 }
+          }
+        }
+      }),
+      // Giant 45KB tool output right at EOF
+      JSON.stringify({ timestamp: new Date(now - 1_000).toISOString(), type: 'response_item', payload: { type: 'custom_tool_call_output', output: 'z'.repeat(45_000) } })
+    ]
+    fs.writeFileSync(filePath, lines.join('\n') + '\n')
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      largeFileThresholdBytes: 32 * 1024,
+      headWindowBytes: 8 * 1024,
+      tailWindowBytes: 16 * 1024,
+      maxTailFallbackBytes: 128 * 1024,
+      maxLineBytes: 8 * 1024
+    })
+
+    try {
+      const sessions = await store.refresh(true, now)
+      assert.equal(sessions.length, 1)
+      const m = computeSessionMetrics(sessions[0], now)
+      assert.equal(m.contextUsed, 70_000)
+      assert.equal(m.sessionUsage.total, 90_500)
+      assert.ok(store.getStats().oversizeLinesSkipped >= 1)
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('large Claude file loads tail immediately, streams middle usage in background, skips oversize lines, and resets on truncation', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-large-claude-'))
+    const now = Date.now()
+    const proj = path.join(tmp, '.claude', 'projects', '-tmp-big-claude')
+    fs.mkdirSync(proj, { recursive: true })
+    const filePath = path.join(proj, 'big-session.jsonl')
+
+    const lines: string[] = []
+    let expectedTotal = 0
+    const addAssistant = (id: string, tsMs: number, input: number, cacheRead: number, output: number, extraContent: unknown[] = [], stopReason = 'tool_use'): void => {
+      lines.push(
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(tsMs).toISOString(),
+          cwd: '/tmp/big-claude',
+          message: {
+            id,
+            model: 'claude-opus-5-5',
+            stop_reason: stopReason,
+            content: extraContent,
+            usage: { input_tokens: input, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 0, output_tokens: output }
+          }
+        })
+      )
+    }
+
+    // Head
+    lines.push(JSON.stringify({ type: 'user', timestamp: new Date(now - 60_000).toISOString(), cwd: '/tmp/big-claude', message: { content: '大型日志性能优化' } }))
+    addAssistant('head-1', now - 59_000, 1_000, 10_000, 100)
+    expectedTotal += 11_100
+
+    // Middle: oversize attachments + streaming duplicate message id (final chunk has larger output)
+    for (let i = 0; i < 6; i++) {
+      lines.push(JSON.stringify({ type: 'attachment', timestamp: new Date(now - 50_000 + i * 2000).toISOString(), content: 'b'.repeat(20_000) }))
+      // Earlier partial streaming chunk for same msg id
+      addAssistant(`mid-${i}`, now - 49_000 + i * 2000, 2_000, 20_000, 10)
+      // Final chunk for same msg id
+      addAssistant(`mid-${i}`, now - 48_500 + i * 2000, 2_000, 20_000, 300)
+      expectedTotal += 22_300
+    }
+
+    // Tail: latest state waiting on AskUserQuestion + TodoWrite
+    addAssistant(
+      'tail-final',
+      now - 2_000,
+      5_000,
+      120_000,
+      500,
+      [
+        {
+          type: 'tool_use',
+          name: 'TodoWrite',
+          input: {
+            todos: [
+              { content: '流式读取', status: 'completed' },
+              { content: '验证测试', status: 'in_progress' }
+            ]
+          }
+        },
+        {
+          type: 'tool_use',
+          name: 'AskUserQuestion',
+          input: { questions: [{ question: '确认合入吗？' }] }
+        }
+      ],
+      'tool_use'
+    )
+    expectedTotal += 125_500
+
+    fs.writeFileSync(filePath, lines.join('\n') + '\n')
+    const fileSize = fs.statSync(filePath).size
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      largeFileThresholdBytes: 32 * 1024,
+      headWindowBytes: 8 * 1024,
+      tailWindowBytes: 16 * 1024,
+      maxLineBytes: 8 * 1024
+    })
+
+    try {
+      // Phase 1: instant Head+Tail load
+      const sessions = await store.refresh(true, now)
+      assert.equal(sessions.length, 1)
+      const sess = sessions[0]
+      assert.equal(store.getStats().tailWindowedReads, 1)
+      assert.ok(store.getStats().bytesReadTotal < fileSize, 'Phase 1 should skip reading full file synchronously')
+      assert.equal(sess.title, '大型日志性能优化')
+      assert.equal(sess.contextUsed, 125_000)
+      assert.equal(sess.state, 'waiting')
+      assert.equal(sess.waitingReason, '确认合入吗？')
+      assert.equal(sess.aiTodos.length, 2)
+
+      // Phase 2: background streaming middle usage completes without corrupting fresher tail state
+      await store.waitForBackground()
+      const m = computeSessionMetrics(sess, now)
+      assert.equal(m.sessionUsage.total, expectedTotal)
+      assert.equal(sess.contextUsed, 125_000)
+      assert.equal(sess.state, 'waiting')
+      assert.equal(sess.waitingReason, '确认合入吗？')
+      assert.equal(sess.aiTodos.length, 2)
+      assert.ok(store.getStats().oversizeLinesSkipped >= 6)
+
+      // Truncation/rewrite resets cleanly
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(now + 1_000).toISOString(),
+          cwd: '/tmp/big-claude',
+          message: { id: 'reset-1', model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 400, cache_read_input_tokens: 3_600, output_tokens: 50 } }
+        }) + '\n'
+      )
+      await store.refresh(false, now + 2_000)
+      assert.equal(sess.contextUsed, 4_000)
+      assert.equal(sess.turns.size, 1)
+      assert.equal(sess.state, 'done')
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('large Antigravity file loads tail immediately and finishes historical usage in background', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-large-ag-'))
+    const now = Date.now()
+    const logsDir = path.join(tmp, '.gemini', 'antigravity', 'brain', 'ag-big-1', '.system_generated', 'logs')
+    fs.mkdirSync(logsDir, { recursive: true })
+    const filePath = path.join(logsDir, 'transcript.jsonl')
+
+    const lines: string[] = []
+    let expectedTotal = 0
+    lines.push(
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 60_000).toISOString(),
+        content: 'Command Working Directory: /tmp/ag-repo\n<USER_REQUEST>AGY大日志测试</USER_REQUEST>'
+      })
+    )
+
+    let step = 1
+    for (let i = 0; i < 6; i++) {
+      lines.push(JSON.stringify({ step_index: step++, type: 'PLANNER_RESPONSE', created_at: new Date(now - 50_000 + i * 3000).toISOString(), status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 2_000, cache_read_tokens: 18_000, output_tokens: 300, thoughts_tokens: 100 }))
+      expectedTotal += 20_400
+      lines.push(JSON.stringify({ step_index: step++, type: 'GENERIC', created_at: new Date(now - 49_000 + i * 3000).toISOString(), status: 'DONE', content: 'g'.repeat(18_000) }))
+    }
+
+    lines.push(
+      JSON.stringify({
+        step_index: step++,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 2_000).toISOString(),
+        status: 'DONE',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 5_000,
+        cache_read_tokens: 95_000,
+        output_tokens: 400,
+        thoughts_tokens: 100,
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: '完成优化', status: 'done' }] } }]
+      })
+    )
+    expectedTotal += 100_500
+
+    fs.writeFileSync(filePath, lines.join('\n') + '\n')
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      largeFileThresholdBytes: 32 * 1024,
+      headWindowBytes: 8 * 1024,
+      tailWindowBytes: 16 * 1024,
+      maxLineBytes: 8 * 1024
+    })
+
+    try {
+      const sessions = await store.refresh(true, now)
+      assert.equal(sessions.length, 1)
+      const sess = sessions[0]
+      assert.equal(store.getStats().tailWindowedReads, 1)
+      assert.equal(sess.title, 'AGY大日志测试')
+      assert.equal(sess.cwd, '/tmp/ag-repo')
+      assert.equal(sess.contextUsed, 100_000)
+      assert.equal(sess.aiTodos.length, 1)
+
+      await store.waitForBackground()
+      const m = computeSessionMetrics(sess, now)
+      assert.equal(m.sessionUsage.total, expectedTotal)
+      assert.equal(sess.contextUsed, 100_000)
+      assert.ok(store.getStats().oversizeLinesSkipped >= 5)
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
 })
