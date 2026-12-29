@@ -226,7 +226,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let todosMap: StoredTodosMap = {}
   let latestSnapshot: CockpitSnapshot | null = null
   let timer: ReturnType<typeof setInterval> | null = null
-  let pollInFlight = false
+  let stateVersion = 0
+  let activePoll: { promise: Promise<CockpitSnapshot>; version: number; forceFull: boolean } | null = null
   let disposed = false
 
   function todoBucketKey(): string {
@@ -356,7 +357,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const quotas = quotaReader.getSnapshot()
     if (forceFull || quotas.fetchedAt === 0 || now - quotas.fetchedAt >= 3 * 60_000) {
       void quotaReader.refresh(forceFull, now).then(() => {
-        if (!disposed && latestSnapshot && !pollInFlight) {
+        if (!disposed && latestSnapshot && !activePoll) {
           latestSnapshot = { ...latestSnapshot, quotas: quotaReader.getSnapshot() }
           orca.panels.post('cockpit.updated', latestSnapshot as unknown as never)
         }
@@ -366,14 +367,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // Refresh Orca Bot `needs_you` items in background (10s TTL) so bot questions surface promptly
     const botItems = botReader.getSnapshot()
     void botReader.refresh(forceFull, now).then((nextBots) => {
-      if (!disposed && latestSnapshot && !pollInFlight) {
+      if (!disposed && latestSnapshot && !activePoll) {
         const prevSig = latestSnapshot.waitingConfirmations
           .filter((w) => w.kind === 'bot')
           .map((w) => `${w.id}:${w.updatedAt}`)
           .join('|')
         const nextSig = nextBots.map((w) => `${w.id}:${w.updatedAt}`).join('|')
         if (prevSig !== nextSig) {
-          void pollAndBroadcast(false)
+          void pollAndBroadcast(false, true)
         }
       }
     })
@@ -385,9 +386,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       lastGitAt = now
     }
 
-    const parsedSessions = store.refresh(forceFull, now, () => {
-      if (!disposed && !pollInFlight) void pollAndBroadcast(false)
-    })
+    const parsedSessions = await store.refresh(
+      forceFull,
+      now,
+      () => {
+        if (!disposed && !activePoll) void pollAndBroadcast(false, true)
+      },
+      wsPathNorm
+    )
     const midnightMs = getLocalMidnightMs(now)
     const sevenDaysAgoMs = now - 7 * 24 * 3600_000
 
@@ -663,22 +669,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return snapshot
   }
 
-  async function pollAndBroadcast(forceFull = false): Promise<CockpitSnapshot> {
-    if (pollInFlight && !forceFull && latestSnapshot) return latestSnapshot
-    pollInFlight = true
-    try {
+  async function pollAndBroadcast(forceFull = false, fromTimer = false): Promise<CockpitSnapshot> {
+    while (activePoll) {
+      if (fromTimer) return activePoll.promise
+      if (!forceFull && activePoll.version === stateVersion) {
+        return activePoll.promise
+      }
+      await activePoll.promise
+    }
+    const startVersion = stateVersion
+    const promise = (async () => {
       const snap = await buildSnapshot(forceFull)
       orca.panels.post('cockpit.updated', snap as unknown as never)
       return snap
+    })()
+    activePoll = { promise, version: startVersion, forceFull }
+    try {
+      return await promise
     } finally {
-      pollInFlight = false
+      if (activePoll?.promise === promise) {
+        activePoll = null
+      }
     }
   }
 
   function resetPollTimer(): void {
     if (timer) clearInterval(timer)
     timer = setInterval(() => {
-      void pollAndBroadcast(false)
+      void pollAndBroadcast(false, true)
     }, settings.pollSeconds * 1000)
   }
 
@@ -694,6 +712,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle('cockpit.selectSession', async (input) => {
       const rec = (input && typeof input === 'object' ? input : {}) as { key?: unknown }
       pinnedSessionKey = typeof rec.key === 'string' && rec.key.trim() ? rec.key.trim() : null
+      stateVersion++
       return (await pollAndBroadcast(false)) as unknown as never
     }),
     orca.panels.handle('cockpit.focusSession', async (input) => {
@@ -707,6 +726,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (typeof rec.key === 'string' && rec.key.trim()) {
         pinnedSessionKey = rec.key.trim()
       }
+      stateVersion++
       try {
         if (typeof rec.botId === 'string' && rec.botId) {
           const opened = await focusBotChat(
@@ -753,6 +773,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         })
         todosMap[key] = list.slice(0, 50)
         await saveTodos()
+        stateVersion++
       }
       return (await pollAndBroadcast(false)) as unknown as never
     }),
@@ -763,6 +784,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (id && todosMap[key]) {
         todosMap[key] = todosMap[key].map((item) => (item.id === id ? { ...item, done: !item.done } : item))
         await saveTodos()
+        stateVersion++
       }
       return (await pollAndBroadcast(false)) as unknown as never
     }),
@@ -773,6 +795,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (id && todosMap[key]) {
         todosMap[key] = todosMap[key].filter((item) => item.id !== id)
         await saveTodos()
+        stateVersion++
       }
       return (await pollAndBroadcast(false)) as unknown as never
     }),
@@ -781,6 +804,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (todosMap[key]) {
         todosMap[key] = todosMap[key].filter((item) => !item.done)
         await saveTodos()
+        stateVersion++
       }
       return (await pollAndBroadcast(false)) as unknown as never
     }),
@@ -798,12 +822,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         focusedDisplayName = ev.context.displayName || focusedDisplayName
         focusedBranch = ev.context.branch || null
       }
+      stateVersion++
       void pollAndBroadcast(false)
     }),
     orca.events.on('workspace.created', () => {
+      stateVersion++
       void refreshWorkspaces().then(() => pollAndBroadcast(false))
     }),
     orca.events.on('workspace.removed', () => {
+      stateVersion++
       void refreshWorkspaces().then(() => pollAndBroadcast(false))
     }),
     orca.events.on('agent.status.changed', (ev) => {
@@ -821,10 +848,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       } else {
         liveEventWaitingByPane.delete(ev.paneKey)
       }
+      stateVersion++
       void pollAndBroadcast(false)
     }),
     orca.settings.onDidChange(() => {
       void loadSettings().then(() => {
+        stateVersion++
         resetPollTimer()
         return pollAndBroadcast(false)
       })
