@@ -1020,7 +1020,7 @@ describe('session-cockpit core logic', () => {
       assert.equal(sess.aiTodos.length, 2)
       assert.ok(store.getStats().oversizeLinesSkipped >= 6)
 
-      // Truncation/rewrite resets cleanly
+      // Truncation/rewrite resets cleanly with a fresh ParsedSession instance
       fs.writeFileSync(
         filePath,
         JSON.stringify({
@@ -1030,10 +1030,13 @@ describe('session-cockpit core logic', () => {
           message: { id: 'reset-1', model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 400, cache_read_input_tokens: 3_600, output_tokens: 50 } }
         }) + '\n'
       )
-      await store.refresh(false, now + 2_000)
-      assert.equal(sess.contextUsed, 4_000)
-      assert.equal(sess.turns.size, 1)
-      assert.equal(sess.state, 'done')
+      const afterReset = await store.refresh(false, now + 2_000)
+      assert.equal(afterReset.length, 1)
+      const resetSess = afterReset[0]
+      assert.notEqual(resetSess, sess)
+      assert.equal(resetSess.contextUsed, 4_000)
+      assert.equal(resetSess.turns.size, 1)
+      assert.equal(resetSess.state, 'done')
     } finally {
       store.stop()
       fs.rmSync(tmp, { recursive: true, force: true })
@@ -1105,6 +1108,282 @@ describe('session-cockpit core logic', () => {
       assert.equal(m.sessionUsage.total, expectedTotal)
       assert.equal(sess.contextUsed, 100_000)
       assert.ok(store.getStats().oversizeLinesSkipped >= 5)
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('Codex midnight binary search crosses >256KB compacted line without discarding right half (regression)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-codex-bigline-bsearch-'))
+    const now = Date.now()
+    const midnight = new Date(now)
+    midnight.setHours(0, 0, 0, 0)
+    const midnightMs = midnight.getTime()
+    const testNow = Math.max(now, midnightMs + 3_600_000)
+    const dt = new Date(testNow)
+    const codexDay = path.join(
+      tmp,
+      '.codex',
+      'sessions',
+      String(dt.getFullYear()),
+      String(dt.getMonth() + 1).padStart(2, '0'),
+      String(dt.getDate()).padStart(2, '0')
+    )
+    fs.mkdirSync(codexDay, { recursive: true })
+    const filePath = path.join(codexDay, 'rollout-2026-12-28T00-00-00-12345678-1111-2222-3333-444444444444.jsonl')
+
+    let cumIn = 0
+    let cumOut = 0
+    let expTotal = 0
+    let expToday = 0
+    const lines: string[] = []
+
+    const pushTc = (tsMs: number, inp: number, out: number): void => {
+      cumIn += inp
+      cumOut += out
+      const tot = inp + out
+      expTotal += tot
+      if (tsMs >= midnightMs) expToday += tot
+      lines.push(
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              model_context_window: 828_400,
+              total_token_usage: { input_tokens: cumIn, cached_input_tokens: 0, output_tokens: cumOut, total_tokens: cumIn + cumOut },
+              last_token_usage: { input_tokens: inp, cached_input_tokens: 0, output_tokens: out, total_tokens: tot }
+            }
+          }
+        })
+      )
+    }
+
+    const tStart = midnightMs - 6 * 3600_000
+    lines.push(JSON.stringify({ timestamp: new Date(tStart).toISOString(), type: 'session_meta', payload: { id: '12345678-1111-2222-3333-444444444444', cwd: '/tmp/bigline' } }))
+    pushTc(tStart + 1000, 60_000, 1_100)
+    // Pad head so first token_count sits inside Head while the 2 MB compacted line sits right over binary search mid
+    lines.push(JSON.stringify({ timestamp: new Date(tStart + 2000).toISOString(), type: 'event_msg', payload: { type: 'item_completed', data: 'h'.repeat(70_000) } }))
+
+    // Giant 2 MB compacted line in yesterday's segment (guarantees initial binary-search mid lands inside it)
+    lines.push(
+      JSON.stringify({
+        timestamp: new Date(midnightMs - 4 * 3600_000).toISOString(),
+        type: 'compacted',
+        payload: { message: '', replacement_history: 'c'.repeat(2 * 1024 * 1024) }
+      })
+    )
+
+    // 15 yesterday token_count turns AFTER the 2 MB compacted line (must NOT be misattributed to today!)
+    for (let i = 0; i < 15; i++) {
+      const ts = midnightMs - (3 - i * 0.15) * 3600_000
+      lines.push(JSON.stringify({ timestamp: new Date(ts - 500).toISOString(), type: 'event_msg', payload: { type: 'item_completed', data: 'y'.repeat(40_000) } }))
+      pushTc(ts, 100_000, 1_000)
+    }
+
+    // Today turns
+    for (let i = 0; i < 5; i++) {
+      const ts = midnightMs + (i + 1) * 300_000
+      lines.push(JSON.stringify({ timestamp: new Date(ts - 500).toISOString(), type: 'event_msg', payload: { type: 'item_completed', data: 't'.repeat(80_000) } }))
+      pushTc(ts, 47_000, 100)
+    }
+
+    fs.writeFileSync(filePath, lines.join('\n') + '\n')
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      largeFileThresholdBytes: 512 * 1024,
+      headWindowBytes: 64 * 1024,
+      tailWindowBytes: 64 * 1024
+    })
+
+    try {
+      const sessions = await store.refresh(true, testNow)
+      assert.equal(sessions.length, 1)
+      const sess = sessions[0]
+      const m = computeSessionMetrics(sess, testNow)
+      assert.equal(m.sessionUsage.total, expTotal)
+
+      let gotToday = 0
+      for (const t of sess.turns.values()) {
+        if (t.endMs >= midnightMs) gotToday += t.total
+      }
+      assert.equal(gotToday, expToday, `today mismatch: got ${gotToday}, expected ${expToday}`)
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('Codex midnight binary search final scan does not skip line-aligned token_count at lo (regression)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-codex-lo-align-'))
+    const now = Date.now()
+    const midnight = new Date(now)
+    midnight.setHours(0, 0, 0, 0)
+    const midnightMs = midnight.getTime()
+    const testNow = Math.max(now, midnightMs + 3_600_000)
+    const dt = new Date(testNow)
+    const codexDay = path.join(
+      tmp,
+      '.codex',
+      'sessions',
+      String(dt.getFullYear()),
+      String(dt.getMonth() + 1).padStart(2, '0'),
+      String(dt.getDate()).padStart(2, '0')
+    )
+    fs.mkdirSync(codexDay, { recursive: true })
+    const filePath = path.join(codexDay, 'rollout-2026-12-28T00-00-00-22345678-1111-2222-3333-444444444444.jsonl')
+
+    let cumIn = 0
+    let cumOut = 0
+    let expTotal = 0
+    let expToday = 0
+    const lines: string[] = []
+
+    const pushTc = (tsMs: number, inp: number, out: number): void => {
+      cumIn += inp
+      cumOut += out
+      const tot = inp + out
+      expTotal += tot
+      if (tsMs >= midnightMs) expToday += tot
+      lines.push(
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              model_context_window: 828_400,
+              total_token_usage: { input_tokens: cumIn, cached_input_tokens: 0, output_tokens: cumOut, total_tokens: cumIn + cumOut },
+              last_token_usage: { input_tokens: inp, cached_input_tokens: 0, output_tokens: out, total_tokens: tot }
+            }
+          }
+        })
+      )
+    }
+
+    // Build ~202 KB file so probeCodexAtOffset stops on the penultimate yesterday token_count,
+    // leaving `lo = probe.endOffset` byte-aligned on the final 505,000-token yesterday line.
+    const tStart = midnightMs - 5 * 3600_000
+    lines.push(JSON.stringify({ timestamp: new Date(tStart).toISOString(), type: 'session_meta', payload: { id: '22345678-1111-2222-3333-444444444444', cwd: '/tmp/loalign' } }))
+    pushTc(tStart + 1000, 10_000, 100)
+    lines.push(JSON.stringify({ timestamp: new Date(tStart + 2000).toISOString(), type: 'event_msg', payload: { type: 'item_completed', data: 'a'.repeat(100_000) } }))
+    // Penultimate yesterday token_count right around midpoint
+    pushTc(midnightMs - 60_000, 15_000, 200)
+    // Final yesterday token_count immediately following (no padding in between!)
+    pushTc(midnightMs - 10_000, 500_000, 5_000)
+    // Padding after midnight so Tail sits past midnight
+    lines.push(JSON.stringify({ timestamp: new Date(midnightMs + 60_000).toISOString(), type: 'event_msg', payload: { type: 'item_completed', data: 'b'.repeat(90_000) } }))
+    pushTc(testNow - 2_000, 20_000, 500)
+
+    fs.writeFileSync(filePath, lines.join('\n') + '\n')
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      largeFileThresholdBytes: 32 * 1024,
+      headWindowBytes: 8 * 1024,
+      tailWindowBytes: 16 * 1024
+    })
+
+    try {
+      const sessions = await store.refresh(true, testNow)
+      assert.equal(sessions.length, 1)
+      const sess = sessions[0]
+      const m = computeSessionMetrics(sess, testNow)
+      assert.equal(m.sessionUsage.total, expTotal)
+
+      let gotToday = 0
+      for (const t of sess.turns.values()) {
+        if (t.endMs >= midnightMs) gotToday += t.total
+      }
+      assert.equal(gotToday, expToday, `today mismatch: got ${gotToday}, expected ${expToday}`)
+    } finally {
+      store.stop()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('concurrent truncation during middle scan neither drops sibling middle tasks nor pollutes reset session (regression)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-trunc-race-'))
+    const now = Date.now()
+    const proj = path.join(tmp, '.claude', 'projects', '-tmp-race')
+    fs.mkdirSync(proj, { recursive: true })
+
+    const makeBigClaudeFile = (filePath: string, prefix: string, mtimeMs: number): number => {
+      const lines: string[] = []
+      let total = 0
+      lines.push(JSON.stringify({ type: 'user', timestamp: new Date(mtimeMs - 60_000).toISOString(), cwd: '/tmp/race', message: { content: `${prefix} 标题` } }))
+      lines.push(JSON.stringify({ type: 'assistant', timestamp: new Date(mtimeMs - 59_000).toISOString(), cwd: '/tmp/race', message: { id: `${prefix}-head`, model: 'claude-opus-5-5', stop_reason: 'tool_use', usage: { input_tokens: 1000, cache_read_input_tokens: 4000, output_tokens: 100 } } }))
+      total += 5_100
+      // Include a 2.2 MB single line in the middle (> 1 MB BACKGROUND_MIDDLE_CHUNK_BUDGET_BYTES)
+      // to also exercise `stillSkipping` persistence across multi-chunk middle scans.
+      lines.push(JSON.stringify({ type: 'attachment', timestamp: new Date(mtimeMs - 40_000).toISOString(), content: 'm'.repeat(2_200_000) }))
+      for (let i = 0; i < 4; i++) {
+        lines.push(JSON.stringify({ type: 'attachment', timestamp: new Date(mtimeMs - 30_000 + i * 1000).toISOString(), content: 'p'.repeat(16_000) }))
+        lines.push(JSON.stringify({ type: 'assistant', timestamp: new Date(mtimeMs - 29_500 + i * 1000).toISOString(), cwd: '/tmp/race', message: { id: `${prefix}-mid-${i}`, model: 'claude-opus-5-5', stop_reason: 'tool_use', usage: { input_tokens: 2000, cache_read_input_tokens: 8000, output_tokens: 200 } } }))
+        total += 10_200
+      }
+      lines.push(JSON.stringify({ type: 'assistant', timestamp: new Date(mtimeMs - 1000).toISOString(), cwd: '/tmp/race', message: { id: `${prefix}-tail`, model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 3000, cache_read_input_tokens: 17_000, output_tokens: 300 } } }))
+      total += 20_300
+      fs.writeFileSync(filePath, lines.join('\n') + '\n')
+      fs.utimesSync(filePath, new Date(mtimeMs), new Date(mtimeMs))
+      return total
+    }
+
+    const fileA = path.join(proj, 'file-a.jsonl')
+    const fileB = path.join(proj, 'file-b.jsonl')
+    makeBigClaudeFile(fileB, 'B', now - 5_000)
+
+    const store = new TranscriptStore(tmp, path.join(tmp, 'orca-data'), {
+      discoveryTtlMs: 120_000,
+      hotDirProbeMs: 1_000,
+      largeFileThresholdBytes: 32 * 1024,
+      headWindowBytes: 8 * 1024,
+      tailWindowBytes: 16 * 1024,
+      maxLineBytes: 8 * 1024
+    })
+
+    try {
+      // 1. Discover fileB first so pendingMiddleScans is deterministically [taskB]
+      const initial = await store.refresh(true, now, undefined, '/tmp/race')
+      assert.equal(initial.length, 1)
+      const oldSessB = initial[0]
+      assert.equal(oldSessB.filePath, fileB)
+
+      // 2. Add fileA via hot-dir probe so pendingMiddleScans is deterministically [taskB, taskA]
+      const expectedA = makeBigClaudeFile(fileA, 'A', now + 2_000)
+      const bump = new Date(now + 2_000)
+      fs.utimesSync(proj, bump, bump)
+      const withBoth = await store.refresh(false, now + 5_000, undefined, '/tmp/race')
+      assert.equal(withBoth.length, 2)
+
+      // 3. Concurrently start draining (runs taskB at index 0) AND truncate fileB while taskB is in flight
+      const drainPromise = store.waitForBackground()
+      fs.writeFileSync(
+        fileB,
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(now + 6_000).toISOString(),
+          cwd: '/tmp/race',
+          message: { id: 'B-reset', model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 500, cache_read_input_tokens: 2500, output_tokens: 50 } }
+        }) + '\n'
+      )
+      fs.utimesSync(fileB, new Date(now + 6_000), new Date(now + 6_000))
+      await store.refresh(false, now + 6_000, undefined, '/tmp/race')
+      await drainPromise
+      await store.waitForBackground()
+
+      const finalSessions = await store.refresh(false, now + 7_000, undefined, '/tmp/race')
+      const finalA = finalSessions.find((s) => s.filePath === fileA)
+      const finalB = finalSessions.find((s) => s.filePath === fileB)
+      assert.ok(finalA)
+      assert.ok(finalB)
+      assert.notEqual(finalB, oldSessB, 'truncated session should be replaced with a fresh instance')
+      // Sibling fileA must have completed its entire middle scan (including past the 2.2 MB line!)
+      assert.equal(computeSessionMetrics(finalA!, now + 7_000).sessionUsage.total, expectedA)
+      // Truncated fileB must contain ONLY its new 3,050-token turn, unpolluted by pre-truncation middle turns
+      assert.equal(finalB?.turns.size, 1)
+      assert.equal(computeSessionMetrics(finalB!, now + 7_000).sessionUsage.total, 3_050)
     } finally {
       store.stop()
       fs.rmSync(tmp, { recursive: true, force: true })

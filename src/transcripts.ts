@@ -1618,6 +1618,7 @@ interface StreamRangeResult {
   bytesRead: number
   consumedOffset: number
   firstCompleteLineOffset: number
+  stillSkipping: boolean
   oversizeLines: number
   stoppedEarly: boolean
 }
@@ -1684,6 +1685,7 @@ async function streamFileRange(
       bytesRead: 0,
       consumedOffset: startOffset,
       firstCompleteLineOffset: startOffset,
+      stillSkipping: false,
       oversizeLines: 0,
       stoppedEarly: false
     }
@@ -1849,6 +1851,7 @@ async function streamFileRange(
     bytesRead: totalBytesRead,
     consumedOffset,
     firstCompleteLineOffset: skippingFirst ? pos : firstCompleteLineOffset,
+    stillSkipping: skippingFirst,
     oversizeLines,
     stoppedEarly
   }
@@ -1865,21 +1868,24 @@ async function probeCodexAtOffset(
 ): Promise<{
   firstTsMs: number | null
   lastTcBeforeLimit: { tsMs: number; cum: TokenCountDetail; endOffset: number } | null
-  firstTcAfter: { tsMs: number; cum: TokenCountDetail; endOffset: number } | null
   endOffset: number
+  endOffsetLineAligned: boolean
 }> {
-  const probeEnd = Math.min(limitOffset, offset + 256 * 1024)
   let firstTsMs: number | null = null
+  let firstLineStart: number | null = null
   let lastTc: { tsMs: number; cum: TokenCountDetail; endOffset: number } | null = null
   let linesSeen = 0
 
+  // Stream up to limitOffset so an oversize line (>256 KB, e.g. 2-22 MB compacted record)
+  // at `offset` is crossed cleanly at 64 KB buffer granularity instead of falsely returning null.
   const res = await streamFileRange(fh, {
     startOffset: offset,
-    endOffset: probeEnd,
+    endOffset: limitOffset,
     maxLineBytes,
     skipFirstPartialLine: offset > 0,
-    dropIncompleteTail: probeEnd < limitOffset,
-    onLine: (line, _s, lineEnd) => {
+    dropIncompleteTail: false,
+    onLine: (line, lineStart, lineEnd) => {
+      if (firstLineStart === null) firstLineStart = lineStart
       linesSeen++
       if (firstTsMs === null) {
         const m = line.slice(0, 120).match(RE_TIMESTAMP)
@@ -1890,14 +1896,22 @@ async function probeCodexAtOffset(
         lastTc = { tsMs: tc.tsMs, cum: tc.cumulativeDetail, endOffset: lineEnd }
         return false
       }
-      // If we already saw a timestamp and scanned 80 lines without a token_count, stop early
-      if (firstTsMs !== null && linesSeen >= 80) return false
+      // Once we have observed at least one timestamp after crossing any initial partial line,
+      // bound the forward search to 80 lines or 256 KB.
+      if (firstTsMs !== null && (linesSeen >= 80 || lineEnd - firstLineStart >= 256 * 1024)) {
+        return false
+      }
     },
-    onOversizeLine: (head) => {
+    onOversizeLine: (head, _tail, lineStart, lineEnd) => {
+      if (firstLineStart === null) firstLineStart = lineStart
       linesSeen++
       if (firstTsMs === null) {
         const m = head.match(RE_TIMESTAMP)
         if (m) firstTsMs = parseIsoMs(m[1])
+      }
+      // Stop right after capturing timestamp from an oversize line so we never scan consecutive multi-MB lines
+      if (firstTsMs !== null && (linesSeen >= 2 || lineEnd - firstLineStart >= 256 * 1024)) {
+        return false
       }
     }
   })
@@ -1908,8 +1922,8 @@ async function probeCodexAtOffset(
   return {
     firstTsMs,
     lastTcBeforeLimit: lastTc,
-    firstTcAfter: lastTc,
-    endOffset: res.consumedOffset
+    endOffset: res.consumedOffset,
+    endOffsetLineAligned: !res.stillSkipping
   }
 }
 
@@ -1924,15 +1938,18 @@ async function findCodexCumulativeBeforeTimestamp(
   if (highOffset <= lowOffset) return null
 
   let lo = lowOffset
+  let loLineAligned = true
   let hi = highOffset
   let bestBefore: { tsMs: number; cum: TokenCountDetail } | null = null
 
-  for (let step = 0; step < 10 && hi - lo > 96 * 1024; step++) {
+  // 14 steps narrow even >1 GB files to <96 KB
+  for (let step = 0; step < 14 && hi - lo > 96 * 1024; step++) {
     const mid = Math.floor((lo + hi) / 2)
     const probe = await probeCodexAtOffset(fh, mid, hi, maxLineBytes, stats)
     const sampleTs = probe.lastTcBeforeLimit?.tsMs ?? probe.firstTsMs
     if (sampleTs === null) {
-      // Midpoint landed inside a massive single line; search the left half instead
+      // Probed all the way from mid to hi and found zero complete timestamped lines in [mid, hi):
+      // the boundary cannot lie in [mid, hi), so shrinking hi = mid is exact.
       hi = mid
       continue
     }
@@ -1940,20 +1957,26 @@ async function findCodexCumulativeBeforeTimestamp(
       if (probe.lastTcBeforeLimit && probe.lastTcBeforeLimit.tsMs < targetMs) {
         bestBefore = { tsMs: probe.lastTcBeforeLimit.tsMs, cum: probe.lastTcBeforeLimit.cum }
       }
-      lo = Math.max(mid + 1, probe.endOffset)
+      if (probe.endOffset > lo) {
+        lo = probe.endOffset
+        loLineAligned = probe.endOffsetLineAligned
+      } else {
+        lo = mid + 1
+        loLineAligned = false
+      }
     } else {
       hi = mid
     }
   }
 
-  // Final bounded scan over the narrowed [lo, hi) window to grab the exact last token_count < targetMs
-  const finalEnd = Math.min(highOffset, hi)
-  if (finalEnd > lo && finalEnd - lo <= 1024 * 1024) {
+  // Final bounded scan over the narrowed [lo, hi) window (+16 KB overlap so a token_count straddling hi is not cut)
+  const finalEnd = Math.min(highOffset, hi + 16 * 1024)
+  if (finalEnd > lo && finalEnd - lo <= 4 * 1024 * 1024) {
     const res = await streamFileRange(fh, {
       startOffset: lo,
       endOffset: finalEnd,
       maxLineBytes,
-      skipFirstPartialLine: lo > lowOffset,
+      skipFirstPartialLine: !loLineAligned,
       dropIncompleteTail: finalEnd < highOffset,
       onLine: (line) => {
         const tc = parseCodexTokenCountLine(line)
@@ -2058,6 +2081,7 @@ export function computeSessionMetrics(session: ParsedSession, now = Date.now()):
 
 interface PendingMiddleScan {
   filePath: string
+  session: ParsedSession
   pos: number
   endOffset: number
   skipFirstPartialLine: boolean
@@ -2219,6 +2243,9 @@ export class TranscriptStore {
       for (const p of this.sessionsByPath.keys()) {
         if (!validPaths.has(p)) this.sessionsByPath.delete(p)
       }
+      this.pendingMiddleScans = this.pendingMiddleScans.filter(
+        (m) => this.sessionsByPath.get(m.filePath) === m.session
+      )
 
       const hotCutoff = now - 6 * 3600_000
       const hotBatch: DiscoveredTranscript[] = []
@@ -2403,8 +2430,10 @@ export class TranscriptStore {
       session = createParsedSession(file)
       this.sessionsByPath.set(file.filePath, session)
     } else if (file.sizeBytes < session.byteOffset) {
-      // File truncated/rewritten: reset cleanly
-      Object.assign(session, createParsedSession(file))
+      // File truncated/rewritten: replace with a fresh ParsedSession instance so any
+      // in-flight background middle scan bound to the old instance cannot pollute it.
+      session = createParsedSession(file)
+      this.sessionsByPath.set(file.filePath, session)
       this.pendingMiddleScans = this.pendingMiddleScans.filter((m) => m.filePath !== file.filePath)
     } else if (file.mtimeMs === session.mtimeMs && file.sizeBytes === session.sizeBytes && session.byteOffset > 0) {
       return
@@ -2629,6 +2658,7 @@ export class TranscriptStore {
           // Queue gentle streaming usage scan of [headEnd, middleEnd) for Claude/Antigravity
           this.pendingMiddleScans.push({
             filePath: file.filePath,
+            session,
             pos: headEnd,
             endOffset: middleEnd,
             skipFirstPartialLine: false
@@ -2773,8 +2803,9 @@ export class TranscriptStore {
   }
 
   private async runMiddleScanChunk(task: PendingMiddleScan): Promise<boolean> {
-    const session = this.sessionsByPath.get(task.filePath)
-    if (!session || task.pos >= task.endOffset) return true
+    if (this.sessionsByPath.get(task.filePath) !== task.session || task.pos >= task.endOffset) {
+      return true
+    }
 
     const sliceEnd = Math.min(task.endOffset, task.pos + BACKGROUND_MIDDLE_CHUNK_BUDGET_BYTES)
     let fh: fsp.FileHandle | null = null
@@ -2787,13 +2818,19 @@ export class TranscriptStore {
         skipFirstPartialLine: task.skipFirstPartialLine,
         dropIncompleteTail: sliceEnd < task.endOffset,
         onLine: (line) => {
-          applyMiddleUsageOnlyLine(session, line)
+          if (this.stopped || this.sessionsByPath.get(task.filePath) !== task.session) {
+            return false
+          }
+          applyMiddleUsageOnlyLine(task.session, line)
         }
       })
       this.stats.bytesReadTotal += res.bytesRead
       this.stats.oversizeLinesSkipped += res.oversizeLines
-      if (res.consumedOffset <= task.pos) {
-        // Current single line exceeded chunk budget; advance past sliceEnd and skip its remainder next tick
+      if (this.sessionsByPath.get(task.filePath) !== task.session) {
+        return true
+      }
+      if (res.stillSkipping || res.consumedOffset <= task.pos) {
+        // Still inside a single line exceeding chunk budget; advance and keep skipping until newline
         task.pos = sliceEnd
         task.skipFirstPartialLine = true
       } else {
@@ -2827,7 +2864,10 @@ export class TranscriptStore {
     if (!this.stopped && this.pendingBackfill.length === 0 && this.pendingMiddleScans.length > 0 && Date.now() - started < 25) {
       const task = this.pendingMiddleScans[0]
       const finished = await this.runMiddleScanChunk(task)
-      if (finished) this.pendingMiddleScans.shift()
+      if (finished) {
+        const idx = this.pendingMiddleScans.indexOf(task)
+        if (idx !== -1) this.pendingMiddleScans.splice(idx, 1)
+      }
       didWork = true
     }
 
